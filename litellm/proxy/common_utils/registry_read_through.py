@@ -57,6 +57,9 @@ READ_THROUGH_MAX_WAIT_SECONDS: Final = 1.0
 
 VectorStoreIndexLookup: TypeAlias = Literal["managed", "unmanaged", "unknown"]
 
+_MODEL_READ_THROUGH_DB_WORK: Final = asyncio.Lock()
+_EVERY_MODEL_RELOADS: Final = asyncio.Lock()
+
 
 class RegistryReadThrough:
     __slots__ = (
@@ -202,22 +205,28 @@ def _db_backed_registries_enabled(object_type: str) -> bool:
 
 
 async def _resync_model_deployments(model_name: str) -> bool:
+    """Looks up and installs under one lock every model read-through shares, and waits outside it for the secrets of
+    the credentials the models name."""
     from litellm.proxy import proxy_server
-    from litellm.proxy.common_utils.credential_hydration import loading_with, read_new_stored_references
+    from litellm.proxy.common_utils.credential_hydration import loading_with, read_new_references, stored_credentials
     from litellm.repositories.model_repository import ModelRepository
 
     if not _db_backed_registries_enabled("models"):
         return False
     prisma_client: Final = proxy_server.prisma_client
     assert prisma_client is not None
-    rows: Final = await _find_rows_by_name_or_id(model_name, ModelRepository(prisma_client).table)
+    async with _MODEL_READ_THROUGH_DB_WORK:
+        rows: Final = await _find_rows_by_name_or_id(model_name, ModelRepository(prisma_client).table)
+        named: Final = await stored_credentials(prisma_client, _credential_names(rows)) if rows else None
     if not rows:
         return False
-    read_first: Final = await read_new_stored_references(prisma_client, _credential_names(rows))
-    async with loading_with(read_first), proxy_server.DB_RECONCILE_LOCK:
+    read_first: Final = None if named is None else await read_new_references(named, running_too=True)
+    async with _MODEL_READ_THROUGH_DB_WORK, loading_with(read_first), proxy_server.DB_RECONCILE_LOCK:
         outcome: Final = await _install_model_rows(rows, _always)
     if outcome in ("no_router", "auto_router"):
-        await _reload_every_model()
+        async with _EVERY_MODEL_RELOADS:
+            if not _model_is_loaded(model_name):
+                await _reload_every_model()
     return outcome == "loaded" or _model_is_loaded(model_name)
 
 
@@ -246,7 +255,7 @@ async def resync_model_deployments_by_ids(model_ids: tuple[str, ...]) -> None:
     )
     async with loading_with(read_first), proxy_server.DB_RECONCILE_LOCK:
         rows: Final = await _find_rows_by_ids(model_ids, writer_table)
-        _ = await _install_model_rows(_without_auto_routers(rows), _names_an_unloaded_credential)
+        _ = await _install_model_rows(_without_auto_routers(rows), _names_a_credential_to_load)
 
 
 async def _find_rows_by_name_or_id(model_name: str, table: "_ModelTable") -> "_ModelRows":
@@ -311,8 +320,8 @@ def _credential_names(rows: "_ModelRows") -> frozenset[str]:
     )
 
 
-def _names_an_unloaded_credential(rows: "_ModelRows") -> bool:
-    return any(_names_an_unloaded_credential_param(row.litellm_params) for row in rows)
+def _names_a_credential_to_load(rows: "_ModelRows") -> bool:
+    return any(_names_a_credential_to_load_param(row.litellm_params) for row in rows)
 
 
 _STORED_LITELLM_PARAMS: Final = TypeAdapter(Mapping[str, object])
@@ -335,9 +344,16 @@ def _names_an_auto_router(stored_litellm_params: object) -> bool:
     return model is not None and model.startswith("auto_router/")
 
 
-def _names_an_unloaded_credential_param(stored_litellm_params: object) -> bool:
+def _names_a_credential_to_load_param(stored_litellm_params: object) -> bool:
+    """Names a credential this worker has not loaded, or one holding a secret manager reference that has never given a
+    secret."""
+    from litellm.proxy.common_utils.credential_hydration import holds_an_unresolved_reference
+
     credential_name: Final = _decrypted_param(stored_litellm_params, "litellm_credential_name")
-    return credential_name is not None and CredentialAccessor.find_credential(credential_name) is None
+    if credential_name is None:
+        return False
+    loaded: Final = CredentialAccessor.find_credential(credential_name)
+    return loaded is None or holds_an_unresolved_reference(loaded)
 
 
 async def _resync_guardrails(guardrail_name: str) -> bool:

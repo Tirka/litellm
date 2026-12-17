@@ -1868,3 +1868,172 @@ async def test_a_redis_model_update_reads_ahead_only_the_named_credentials_this_
     await resync_model_deployments_by_ids(("m-loaded", "m-unloaded"))
 
     assert loads_found_read == [("os.environ/REDIS_UPDATE_TEST_UNLOADED",)]
+
+
+def _model_read_through_rig(
+    monkeypatch: pytest.MonkeyPatch, rows_by_model: "Mapping[str, Sequence[Mapping[str, str]]]", get_secret: object
+) -> "tuple[dict[str, int], list[str]]":
+    from types import SimpleNamespace
+
+    import litellm
+    import litellm.proxy.proxy_server as proxy_server
+    from litellm.proxy.common_utils import credential_hydration, registry_read_through
+    from litellm.types.secret_managers.main import KeyManagementSettings
+    from litellm.types.utils import CredentialItem
+
+    lookups: Final = {"running": 0, "most_at_once": 0}
+    loads: Final[list[str]] = []
+
+    async def find_models(where: Mapping[str, str]) -> list[SimpleNamespace]:
+        lookups["running"] += 1
+        lookups["most_at_once"] = max(lookups["most_at_once"], lookups["running"])
+        await asyncio.sleep(0.01)
+        lookups["running"] -= 1
+        return [SimpleNamespace(litellm_params=params) for params in rows_by_model.get(where.get("model_name", ""), ())]
+
+    async def load_credentials(prisma_client: object) -> None:
+        loads.append("credentials")
+
+    prisma_client: Final = MagicMock()
+    prisma_client.db.litellm_proxymodeltable.find_many = find_models
+    prisma_client.db.litellm_credentialstable.find_many = AsyncMock(
+        return_value=[
+            CredentialItem(
+                credential_name="slow-cred",
+                credential_values={"api_key": "os.environ/READ_THROUGH_TEST_SLOW"},
+                credential_info={},
+            )
+        ]
+    )
+    router: Final = MagicMock()
+    router.registry.return_value.deployments.return_value = []
+    monkeypatch.setattr(registry_read_through, "_MODEL_READ_THROUGH_DB_WORK", asyncio.Lock())
+    monkeypatch.setattr(registry_read_through, "_EVERY_MODEL_RELOADS", asyncio.Lock())
+    monkeypatch.setattr(registry_read_through.model_registry_read_through, "_is_loaded", nothing_loaded)
+    monkeypatch.setattr(registry_read_through.model_registry_read_through, "_window_started_at", float("-inf"))
+    monkeypatch.setattr(credential_hydration, "get_secret", get_secret)
+    monkeypatch.setattr(credential_hydration, "CREDENTIAL_REFERENCE_READ_SECONDS", 60)
+    monkeypatch.setattr(litellm, "credential_list", [])
+    monkeypatch.setattr(litellm, "secret_manager_client", MagicMock())
+    monkeypatch.setattr(litellm, "_key_management_settings", KeyManagementSettings())
+    monkeypatch.setattr(proxy_server, "prisma_client", prisma_client)
+    monkeypatch.setattr(proxy_server, "store_model_in_db", True)
+    monkeypatch.setattr(proxy_server, "llm_router", router)
+    monkeypatch.setattr(proxy_server, "llm_model_list", None)
+    monkeypatch.setattr(proxy_server.proxy_config, "get_credentials", load_credentials)
+    monkeypatch.setattr(proxy_server.proxy_config, "_add_deployment", lambda db_models: 0)
+    return lookups, loads
+
+
+@pytest.mark.asyncio
+async def test_model_read_throughs_look_up_one_at_a_time_and_none_waits_on_another_models_secret(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import threading
+
+    from litellm.proxy.common_utils import registry_read_through
+
+    reading: Final = threading.Event()
+    answer: Final = threading.Event()
+
+    def get_secret(reference: str) -> str:
+        reading.set()
+        _ = answer.wait(timeout=30)
+        return "the slow secret"
+
+    own_keys: Final = tuple(f"no-credential-model-{n}" for n in range(4))
+    lookups, _ = _model_read_through_rig(
+        monkeypatch,
+        {
+            "waits-on-a-secret": ({"model": "openai/gpt-4o", "litellm_credential_name": "slow-cred"},),
+            **{name: ({"model": "openai/gpt-4o"},) for name in own_keys},
+        },
+        get_secret,
+    )
+    read_through: Final = registry_read_through.model_registry_read_through
+    waiting: Final = asyncio.ensure_future(read_through.attempt("waits-on-a-secret"))
+    try:
+        assert await asyncio.to_thread(reading.wait, 10)
+        others: Final = await asyncio.wait_for(
+            asyncio.gather(*(read_through.attempt(name) for name in own_keys)), timeout=10
+        )
+        still_waiting: Final = not waiting.done()
+    finally:
+        answer.set()
+
+    assert (await waiting, others, still_waiting, lookups["most_at_once"]) == (True, [True] * 4, True, 1)
+
+
+@pytest.mark.asyncio
+async def test_model_read_throughs_that_need_every_model_reloaded_reload_once(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import litellm.proxy.proxy_server as proxy_server
+    from litellm.proxy.common_utils import registry_read_through
+
+    _model_read_through_rig(
+        monkeypatch,
+        {name: ({"model": "openai/gpt-4o"},) for name in ("first-model", "second-model")},
+        lambda reference: None,
+    )
+    monkeypatch.setattr(proxy_server, "llm_router", None)
+    loaded: Final[set[str]] = set()
+    reloads: Final[list[str]] = []
+
+    async def reload_every_model() -> None:
+        reloads.append("every model")
+        await asyncio.sleep(0.05)
+        loaded.update(("first-model", "second-model"))
+
+    monkeypatch.setattr(registry_read_through, "_reload_every_model", reload_every_model)
+    monkeypatch.setattr(registry_read_through, "_model_is_loaded", lambda name: name in loaded)
+
+    found: Final = await asyncio.gather(
+        registry_read_through._resync_model_deployments("first-model"),
+        registry_read_through._resync_model_deployments("second-model"),
+    )
+
+    assert (found, reloads) == ([True, True], ["every model"])
+
+
+@pytest.mark.asyncio
+async def test_a_redis_model_update_loads_its_credential_again_when_that_credential_never_gave_a_secret(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from litellm.proxy.common_utils import credential_hydration
+    from litellm.proxy.common_utils.registry_read_through import resync_model_deployments_by_ids
+    from litellm.types.utils import CredentialItem
+
+    _, loads = _model_read_through_rig(monkeypatch, {}, lambda reference: None)
+    import litellm
+    import litellm.proxy.proxy_server as proxy_server
+
+    (never_resolved,) = credential_hydration.resolved_credentials(
+        (
+            CredentialItem(
+                credential_name="slow-cred",
+                credential_values={"api_key": "os.environ/READ_THROUGH_TEST_SLOW"},
+                credential_info={},
+            ),
+        )
+    )
+    (resolved,) = credential_hydration.resolved_credentials(
+        (
+            CredentialItem(
+                credential_name="resolved-cred",
+                credential_values={"api_key": "os.environ/READ_THROUGH_TEST_RESOLVED"},
+                credential_info={},
+            ),
+        )
+    )
+    resolved.credential_values["api_key"] = "the secret it gave"
+    monkeypatch.setattr(litellm, "credential_list", [never_resolved, resolved])
+    loads_by_credential: Final[dict[str, int]] = {}
+    for name in ("resolved-cred", "slow-cred"):
+        proxy_server.prisma_client.db.litellm_proxymodeltable.find_many = AsyncMock(
+            return_value=[MagicMock(litellm_params={"model": "openai/gpt-4o", "litellm_credential_name": name})]
+        )
+        await resync_model_deployments_by_ids((f"model-naming-{name}",))
+        loads_by_credential[name] = len(loads)
+
+    assert loads_by_credential == {"resolved-cred": 0, "slow-cred": 1}

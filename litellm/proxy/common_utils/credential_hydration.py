@@ -284,6 +284,11 @@ async def _until_reads_finish(reads: frozenset[Future[_Secret]]) -> None:
         pending = frozenset(read for read in pending if not read.done())
 
 
+def holds_an_unresolved_reference(loaded: CredentialItem) -> bool:
+    """A loaded credential holding a secret manager reference that has never given a secret."""
+    return any(_read_from_a_manager(reference) for reference in _references_in(loaded).values())
+
+
 def _never_resolved(credential: CredentialItem, loaded: CredentialItem | None) -> Iterator[tuple[str, str]]:
     if loaded is None:
         return iter(())
@@ -343,25 +348,34 @@ async def read_new_references(credentials: Sequence[CredentialItem], *, running_
     return MappingProxyType({reference: read.result() if read.done() else None for reference, read in reads.items()})
 
 
-async def read_new_stored_references(
+async def stored_credentials(
     prisma_client: PrismaClient, credential_names: Collection[str] | None = None
-) -> SecretsRead | None:
-    """read_new_references over the stored credentials, or, when `credential_names` is given, over only those, also
-    waiting for a running read of a reference they hold that has never given a secret; None without a secret manager,
-    with no name given, or when the stored credentials cannot be read."""
+) -> tuple[CredentialItem, ...] | None:
+    """The stored credentials, or only those named in `credential_names` when it is given; None without a secret
+    manager, with no name given, or when the stored credentials cannot be read."""
     if litellm.secret_manager_client is None or (credential_names is not None and not credential_names):
         return None
     try:
         stored: Final = await CredentialsRepository(WriterPinnedClient(prisma_client.db)).find_all()
-        credentials: Final = tuple(
+        return tuple(
             decrypted_credential(CredentialItem.model_validate(row.model_dump()))
             for row in stored
             if credential_names is None or row.credential_name in credential_names
         )
-        return await read_new_references(credentials, running_too=credential_names is not None)
     except Exception as e:  # noqa: BLE001  # the load that follows reads them itself
         verbose_proxy_logger.warning("Reading new credential references failed with %s", type(e).__name__)
         return None
+
+
+async def read_new_stored_references(
+    prisma_client: PrismaClient, credential_names: Collection[str] | None = None
+) -> SecretsRead | None:
+    """read_new_references over stored_credentials, also waiting, when `credential_names` is given, for a running read
+    of a reference they hold that has never given a secret."""
+    credentials: Final = await stored_credentials(prisma_client, credential_names)
+    if credentials is None:
+        return None
+    return await read_new_references(credentials, running_too=credential_names is not None)
 
 
 @asynccontextmanager
