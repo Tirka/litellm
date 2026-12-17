@@ -2029,6 +2029,58 @@ async def test_a_model_deleted_while_its_read_through_waits_for_a_secret_is_not_
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("installed_meanwhile_with", "loads_after_the_wait"),
+    [("os.environ/READ_THROUGH_TEST_SLOW", ["credentials"]), ("the secret another load read", [])],
+    ids=["credential-still-holding-the-reference", "credential-already-resolved"],
+)
+async def test_a_model_another_load_installed_during_its_read_through_wait_takes_the_secret_read(
+    installed_meanwhile_with: str, loads_after_the_wait: list[str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import threading
+
+    import litellm
+    from litellm.proxy.common_utils import registry_read_through
+    from litellm.types.utils import CredentialItem
+
+    reading: Final = threading.Event()
+    answer: Final = threading.Event()
+
+    def get_secret(reference: str) -> str:
+        reading.set()
+        _ = answer.wait(timeout=30)
+        return "the secret"
+
+    _, loads = _model_read_through_rig(
+        monkeypatch,
+        {"installed-meanwhile": ({"model": "openai/gpt-4o", "litellm_credential_name": "slow-cred"},)},
+        get_secret,
+    )
+    read_through: Final = registry_read_through.model_registry_read_through
+    installed: Final[set[str]] = set()
+    monkeypatch.setattr(read_through, "_is_loaded", lambda name: name in installed)
+    waiting: Final = asyncio.ensure_future(read_through.attempt("installed-meanwhile"))
+    try:
+        assert await asyncio.to_thread(reading.wait, 10)
+        monkeypatch.setattr(
+            litellm,
+            "credential_list",
+            [
+                CredentialItem(
+                    credential_name="slow-cred",
+                    credential_values={"api_key": installed_meanwhile_with},
+                    credential_info={},
+                )
+            ],
+        )
+        installed.add("installed-meanwhile")
+    finally:
+        answer.set()
+
+    assert (await asyncio.wait_for(waiting, timeout=10), loads) == (True, loads_after_the_wait)
+
+
+@pytest.mark.asyncio
 async def test_credential_model_read_throughs_that_need_every_model_reloaded_reload_once(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:

@@ -352,6 +352,17 @@ def _never_resolved_by_manager(
                 yield reference, name
 
 
+def _loaded_references(credential_names: Collection[str]) -> Iterator[str]:
+    for credential in litellm.credential_list:
+        if credential.credential_name in credential_names:
+            yield from _references_in(credential).values()
+
+
+def misses_a_secret_read(credential_names: Collection[str], read: SecretsRead) -> bool:
+    """A loaded credential among `credential_names` still holds as written a reference `read` has a secret for."""
+    return any(read.get(reference) is not None for reference in _loaded_references(credential_names))
+
+
 async def read_new_references(credentials: Sequence[CredentialItem], *, running_too: bool = False) -> SecretsRead:
     """Reads the secret manager references the loaded credentials do not hold yet and waits for them as a load would,
     by reference, with None for a read that has not finished. With `running_too`, it also waits for a read already

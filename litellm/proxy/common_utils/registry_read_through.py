@@ -138,7 +138,8 @@ class RegistryReadThrough:
 class _ModelRegistryReadThrough(RegistryReadThrough):
     """With a secret manager set, a model whose rows name stored credentials waits for their secrets outside the lock
     every model read-through shares, holding a lock of its own, then is looked up again and installed under the shared
-    lock. Other models resync as RegistryReadThrough does, waiting on no secret."""
+    lock, also when another load installed it meanwhile with a credential still holding a reference those reads gave a
+    secret for. Other models resync as RegistryReadThrough does, waiting on no secret."""
 
     __slots__ = ("_model_locks",)
 
@@ -160,7 +161,9 @@ class _ModelRegistryReadThrough(RegistryReadThrough):
                         return await self._found(key, self._resync(key))
             read_first: Final = await _read_first(key, credentials)
             async with self._lock, _loading_with(read_first):
-                return self._is_loaded(key) or await self._found(key, self._resync(key))
+                if self._is_loaded(key) and not _misses_a_secret_read(credentials, read_first):
+                    return True
+                return await self._found(key, self._resync(key))
 
 
 class ThrottledTableReload:
@@ -270,6 +273,13 @@ async def _read_first(model_name: str, credentials: "tuple[CredentialItem, ...]"
     except Exception as e:  # noqa: BLE001  # the install that follows reads them in the background
         verbose_proxy_logger.warning("registry read-through for %r could not read credentials first: %s", model_name, e)
         return None
+
+
+def _misses_a_secret_read(credentials: "tuple[CredentialItem, ...]", read_first: "SecretsRead | None") -> bool:
+    from litellm.proxy.common_utils.credential_hydration import misses_a_secret_read
+
+    names: Final = frozenset(credential.credential_name for credential in credentials)
+    return read_first is not None and misses_a_secret_read(names, read_first)
 
 
 def _loading_with(read_first: "SecretsRead | None") -> "AbstractAsyncContextManager[None]":
