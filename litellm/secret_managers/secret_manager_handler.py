@@ -16,6 +16,7 @@ from typing import Final, Protocol
 
 import litellm
 from litellm._logging import print_verbose
+from litellm.constants import CREDENTIAL_REFERENCE_LOAD_SECONDS
 from litellm.litellm_core_utils.core_helpers import require_attributes
 from litellm.types.secret_managers.main import KeyManagementSettings, KeyManagementSystem
 
@@ -70,11 +71,11 @@ class _AwsKmsClient(Protocol):
 
 
 class _GoogleSecretManagerClient(Protocol):
-    def get_secret_from_google_secret_manager(self, secret_name: str) -> str | None: ...
+    def get_secret_from_google_secret_manager(self, secret_name: str, timeout: float | None = None) -> str | None: ...
 
 
 class _SyncSecretReader(Protocol):
-    def sync_read_secret(self, secret_name: str) -> str | None: ...
+    def sync_read_secret(self, secret_name: str, timeout: float | None = None) -> str | None: ...
 
 
 class _AsyncOptionalParamsSecretReader(Protocol):
@@ -126,6 +127,10 @@ def reading_in_background() -> Generator[None]:
         yield
     finally:
         _READING_IN_BACKGROUND.reset(token)
+
+
+def _background_read_timeout() -> Mapping[str, float]:
+    return {"timeout": CREDENTIAL_REFERENCE_LOAD_SECONDS} if _READING_IN_BACKGROUND.get() else {}
 
 
 def _read_unless_cached(
@@ -241,7 +246,9 @@ def get_secret_from_manager(
                 GoogleSecretManager,
                 secret_name,
                 (_GOOGLE_SECRET_MANAGER_LOCK, _BACKGROUND_GOOGLE_SECRET_MANAGER_LOCK),
-                lambda: google_secret_manager_client.get_secret_from_google_secret_manager(secret_name),
+                lambda: google_secret_manager_client.get_secret_from_google_secret_manager(
+                    secret_name, **_background_read_timeout()
+                ),
             )
             print_verbose(f"secret from google secret manager: [set={secret is not None}]")
             if secret is None:
@@ -260,7 +267,7 @@ def get_secret_from_manager(
                 HashicorpSecretManager,
                 secret_name,
                 (_SYNC_SECRET_MANAGER_LOCK, _BACKGROUND_SYNC_SECRET_MANAGER_LOCK),
-                lambda: hashicorp_client.sync_read_secret(secret_name=secret_name),
+                lambda: hashicorp_client.sync_read_secret(secret_name=secret_name, **_background_read_timeout()),
             )
             if secret is None:
                 raise ValueError(f"No secret found in Hashicorp Secret Manager for {secret_name}")
@@ -278,7 +285,7 @@ def get_secret_from_manager(
                 CyberArkSecretManager,
                 secret_name,
                 (_SYNC_SECRET_MANAGER_LOCK, _BACKGROUND_SYNC_SECRET_MANAGER_LOCK),
-                lambda: cyberark_client.sync_read_secret(secret_name=secret_name),
+                lambda: cyberark_client.sync_read_secret(secret_name=secret_name, **_background_read_timeout()),
             )
             if secret is None:
                 raise ValueError(f"No secret found in CyberArk Secret Manager for {secret_name}")

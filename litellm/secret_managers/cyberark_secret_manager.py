@@ -11,6 +11,7 @@ import yaml
 import litellm
 from litellm._logging import verbose_logger
 from litellm.caching import InMemoryCache
+from litellm.constants import CREDENTIAL_REFERENCE_READ_SECONDS
 from litellm.llms.custom_httpx.http_handler import (
     AsyncHTTPHandler,
     get_async_httpx_client,
@@ -18,6 +19,7 @@ from litellm.llms.custom_httpx.http_handler import (
     httpxSpecialProvider,
 )
 from litellm.secret_managers.cache_write_guard import CacheWriteGuard
+from litellm.secret_managers.login_lock import OneLoginAtATime
 from litellm.types.secret_managers.main import KeyManagementSystem
 
 from .base_secret_manager import BaseSecretManager, raise_if_unsafe_secret_name
@@ -60,6 +62,7 @@ class CyberArkSecretManager(BaseSecretManager):
         _refresh_interval: Final = int(os.environ.get("CYBERARK_REFRESH_INTERVAL", "300"))
         self.cache = InMemoryCache(default_ttl=_refresh_interval)
         self._cache_guard: Final = CacheWriteGuard()
+        self._login: Final = OneLoginAtATime(CREDENTIAL_REFERENCE_READ_SECONDS)
 
         if premium_user is not True:
             raise ValueError(
@@ -123,7 +126,7 @@ class CyberArkSecretManager(BaseSecretManager):
         Returns:
             dict: Headers with authentication token
         """
-        token: Final = self._authenticate()
+        token: Final = self._login.log_in(self._authenticate)
         return {"Authorization": f'Token token="{token}"'}
 
     async def _ensure_variable_exists(self, secret_name: str, async_client: AsyncHTTPHandler) -> None:
@@ -259,14 +262,17 @@ class CyberArkSecretManager(BaseSecretManager):
         """
         epoch: Final = self._cache_guard.read_started(secret_name)
         # Check cache first
-        if self.cache.get_cache(secret_name) is not None:
-            return self.cache.get_cache(secret_name)
+        cached: Final = self.cached_secret(secret_name)
+        if cached is not None:
+            return cached
 
         sync_client: Final = get_httpx_client(params={"ssl_verify": self.ssl_verify})
 
         try:
             url: Final = self.get_url(secret_name)
-            response: Final = sync_client.client.get(url, headers=self._get_request_headers())
+            response: Final = sync_client.client.get(
+                url, headers=self._get_request_headers(), **({} if timeout is None else {"timeout": timeout})
+            )
             response.raise_for_status()
 
             # CyberArk Conjur returns the raw secret value as text

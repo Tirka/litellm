@@ -9,13 +9,14 @@ from typing_extensions import ReadOnly, TypedDict
 import litellm
 from litellm._logging import verbose_logger
 from litellm.caching import InMemoryCache
-from litellm.constants import SECRET_MANAGER_REFRESH_INTERVAL
+from litellm.constants import CREDENTIAL_REFERENCE_READ_SECONDS, SECRET_MANAGER_REFRESH_INTERVAL
 from litellm.llms.custom_httpx.http_handler import (
     get_async_httpx_client,
     get_httpx_client,
     httpxSpecialProvider,
 )
 from litellm.secret_managers.cache_write_guard import CacheWriteGuard
+from litellm.secret_managers.login_lock import OneLoginAtATime
 from litellm.types.secret_managers.main import KeyManagementSystem
 
 from .base_secret_manager import BaseSecretManager, raise_if_unsafe_secret_name
@@ -130,6 +131,7 @@ class HashicorpSecretManager(BaseSecretManager):
         _refresh_interval = int(_refresh_interval) if _refresh_interval else SECRET_MANAGER_REFRESH_INTERVAL
         self.cache = InMemoryCache(default_ttl=_refresh_interval)  # store in memory for 1 day
         self._cache_guard: Final = CacheWriteGuard()
+        self._login: Final = OneLoginAtATime(CREDENTIAL_REFERENCE_READ_SECONDS)
 
     def _verify_required_credentials_exist(self) -> None:
         """
@@ -389,11 +391,11 @@ class HashicorpSecretManager(BaseSecretManager):
         """
         # Priority 1: AppRole auth
         if self.approle_role_id and self.approle_secret_id:
-            return {"X-Vault-Token": self._auth_via_approle()}
+            return {"X-Vault-Token": self._login.log_in(self._auth_via_approle)}
 
         # Priority 2: TLS cert auth
         if self.tls_cert_path and self.tls_key_path:
-            return {"X-Vault-Token": self._auth_via_tls_cert()}
+            return {"X-Vault-Token": self._login.log_in(self._auth_via_tls_cert)}
 
         # Priority 3: Direct token
         return {"X-Vault-Token": self.vault_token}
@@ -465,7 +467,7 @@ class HashicorpSecretManager(BaseSecretManager):
             if cached_body is not None:
                 return self._get_secret_value_from_json_response(cached_body, target["data_key"])
 
-            response: Final = sync_client.get(target["url"], headers=self._get_request_headers())
+            response: Final = sync_client.get(target["url"], headers=self._get_request_headers(), timeout=timeout)
             response.raise_for_status()
 
             json_resp: Final = _json_object_body(response)

@@ -96,30 +96,28 @@ class GoogleSecretManager(GCSBucketBase, BaseSecretManager):
     def forget_cached_secret(self, secret_name: str) -> None:
         self._invalidate_secret_cache(secret_name)
 
-    def get_secret_from_google_secret_manager(self, secret_name: str) -> str | None:
+    def get_secret_from_google_secret_manager(self, secret_name: str, timeout: float | None = None) -> str | None:
         """
         Retrieve a secret from Google Secret Manager or cache.
 
         Args:
             secret_name (str): The name of the secret.
+            timeout (float | None): Seconds to wait for Google Secret Manager, or None for the client's default.
 
         Returns:
             str: The secret value if successful, None otherwise.
         """
         epoch: Final = self._secret_read_epoch(secret_name)
-        if self.always_read_secret_manager is not True:
-            cached_secret: Final = self.cache.get_cache(secret_name)
-            if cached_secret is not None:
-                return cached_secret
-            if secret_name in self.cache.cache_dict:
-                return cached_secret
+        cached, cached_secret = self._read_cached_secret(secret_name)
+        if cached:
+            return cached_secret
 
         _secret_name: Final = f"projects/{self.PROJECT_ID}/secrets/{secret_name}/versions/latest"
         headers: Final = self.sync_construct_request_headers()
         url: Final = f"https://secretmanager.googleapis.com/v1/{_secret_name}:access"
 
         # Send the GET request to retrieve the secret
-        response: Final = self.sync_httpx_client.get(url=url, headers=headers)
+        response: Final = self.sync_httpx_client.get(url=url, headers=headers, timeout=timeout)
 
         if response.status_code != 200:
             verbose_logger.error("Google Secret Manager retrieval error: %s", str(response.text))
