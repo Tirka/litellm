@@ -504,7 +504,7 @@ async def test_a_load_handed_the_reads_made_before_it_serves_them_and_never_wait
     )
 
     try:
-        read_first: Final = await asyncio.to_thread(read_new_references, (credential,))
+        read_first: Final = await read_new_references((credential,))
         monkeypatch.setattr(credential_hydration, "CREDENTIAL_REFERENCE_READ_SECONDS", 60)
         async with loading_with(read_first):
             loaded: Final = await asyncio.wait_for(
@@ -588,7 +588,8 @@ def _finished_read(secret: str | None) -> Future[str | None]:
     ],
     ids=["a-failed-read-of-a-reference-in-use", "a-read-for-a-deleted-credential"],
 )
-def test_a_saved_credential_reads_again_rather_than_take_a_failed_or_left_over_read(
+@pytest.mark.asyncio
+async def test_a_saved_credential_reads_again_rather_than_take_a_failed_or_left_over_read(
     loaded: list[CredentialItem], left_over: str | None, monkeypatch: pytest.MonkeyPatch
 ):
     monkeypatch.setattr(credential_hydration, "get_secret", lambda reference: f"secret of {reference}")
@@ -603,12 +604,13 @@ def test_a_saved_credential_reads_again_rather_than_take_a_failed_or_left_over_r
         credential_info={},
     )
 
-    assert dict(read_new_references((saved,))) == {
+    assert dict(await read_new_references((saved,))) == {
         "os.environ/HYDRATION_TEST_LEFT_OVER": "secret of os.environ/HYDRATION_TEST_LEFT_OVER"
     }
 
 
-def test_a_saved_credential_takes_a_finished_read_of_a_reference_another_loaded_credential_uses(
+@pytest.mark.asyncio
+async def test_a_saved_credential_takes_a_finished_read_of_a_reference_another_loaded_credential_uses(
     monkeypatch: pytest.MonkeyPatch,
 ):
     monkeypatch.setattr(credential_hydration, "get_secret", lambda reference: "a second read")
@@ -627,7 +629,7 @@ def test_a_saved_credential_takes_a_finished_read_of_a_reference_another_loaded_
         credential_info={},
     )
 
-    assert dict(read_new_references((saved,))) == {"os.environ/HYDRATION_TEST_SHARED": "read since the last load"}
+    assert dict(await read_new_references((saved,))) == {"os.environ/HYDRATION_TEST_SHARED": "read since the last load"}
 
 
 def _openai_credential(credential_name: str, api_key: str) -> CredentialItem:
@@ -720,3 +722,56 @@ async def test_reading_stored_references_reads_only_the_credentials_named(monkey
         ["os.environ/HYDRATION_TEST_NAMED"],
         1,
     )
+
+
+@pytest.mark.asyncio
+async def test_reading_new_references_before_a_load_holds_no_thread_of_the_event_loop_while_a_read_hangs(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    reading: Final = threading.Event()
+    answer: Final = threading.Event()
+
+    def read(reference: str) -> str:
+        reading.set()
+        answer.wait(timeout=60)
+        return f"secret of {reference}"
+
+    monkeypatch.setattr(credential_hydration, "get_secret", read)
+    monkeypatch.setattr(litellm, "credential_list", [])
+    _secret_manager_holding(monkeypatch)
+    one_thread: Final = ThreadPoolExecutor(max_workers=1)
+    asyncio.get_running_loop().set_default_executor(one_thread)
+    read_first: Final = asyncio.ensure_future(
+        read_new_references((_openai_credential("hung", "os.environ/HYDRATION_TEST_NO_THREAD_HUNG"),))
+    )
+    try:
+        assert await asyncio.to_thread(reading.wait, 10)
+        other_work: Final = await asyncio.wait_for(asyncio.to_thread(lambda: "ran"), timeout=10)
+        still_reading: Final = not read_first.done()
+    finally:
+        answer.set()
+    await read_first
+
+    assert (other_work, still_reading) == ("ran", True)
+
+
+class KeyManagementServiceClient:
+    """Stands in for a Google KMS client, which get_secret reads whatever hosted_keys lists."""
+
+
+@pytest.mark.asyncio
+async def test_a_reference_hosted_keys_leaves_out_is_read_ahead_when_the_client_reads_it_anyway(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    monkeypatch.setattr(credential_hydration, "get_secret", lambda reference: f"secret of {reference}")
+    monkeypatch.setattr(litellm, "credential_list", [])
+    monkeypatch.setattr(litellm, "secret_manager_client", KeyManagementServiceClient())
+    monkeypatch.setattr(
+        litellm, "_key_management_settings", KeyManagementSettings(hosted_keys=["HYDRATION_TEST_LISTED"])
+    )
+
+    read_first: Final = await read_new_references(
+        (_openai_credential("unlisted", "os.environ/HYDRATION_TEST_UNLISTED"),)
+    )
+
+    assert dict(read_first) == {"os.environ/HYDRATION_TEST_UNLISTED": "secret of os.environ/HYDRATION_TEST_UNLISTED"}

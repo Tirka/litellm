@@ -29,14 +29,19 @@ from litellm.proxy.common_utils.encrypt_decrypt_utils import decrypt_value_helpe
 from litellm.proxy.db.routing_prisma_wrapper import WriterPinnedClient
 from litellm.proxy.utils import PrismaClient
 from litellm.repositories.credentials_repository import CredentialsRepository
-from litellm.secret_managers.main import get_secret, secret_manager_would_be_consulted
-from litellm.secret_managers.secret_manager_handler import reading_in_background
+from litellm.secret_managers.main import (
+    _should_read_secret_from_secret_manager,  # pyright: ignore[reportPrivateUsage]  # canonical resolver is private
+    get_secret,
+    secret_manager_would_be_consulted,
+)
+from litellm.secret_managers.secret_manager_handler import reading_in_background, resolve_secret_manager_type
 from litellm.types.router import (
     GenericLiteLLMParams,
     holds_secret_pointer,
     server_owned_wif_fields_present,
     server_owned_wif_fields_written,
 )
+from litellm.types.secret_managers.main import KeyManagementSystem
 from litellm.types.utils import (
     OIDC_SECRET_REFERENCE_PREFIX,
     CredentialItem,
@@ -138,6 +143,16 @@ _PENDING_READS: Final[dict[str, Future[_Secret]]] = {}  # mutable-ok: reads a la
 _PENDING_READS_LOCK: Final = threading.Lock()
 
 
+def _read_from_a_manager(reference: str) -> bool:
+    """Whether get_secret reads `reference` from the secret manager rather than the environment: a name hosted_keys
+    lets it consult, or any name with an Azure Key Vault or Google KMS client, which get_secret reads past hosted_keys."""
+    return secret_manager_would_be_consulted(reference) or (
+        _should_read_secret_from_secret_manager()
+        and resolve_secret_manager_type(litellm.secret_manager_client, KeyManagementSystem.LOCAL.value)
+        != KeyManagementSystem.LOCAL.value
+    )
+
+
 def _resolvable_reference(key: str, value: object) -> str | None:
     """An ``os.environ/oidc/`` value is left as written: the ``oidc/`` form already resolves at call time, where the
     rules on who may attach such a credential apply."""
@@ -164,7 +179,7 @@ def _read_references(
         {
             reference: _referenced_secret(name, reference)
             for reference, name in credential_names.items()
-            if not secret_manager_would_be_consulted(reference)
+            if not _read_from_a_manager(reference)
         }
     )
     from_manager: Final = _read_from_manager(
@@ -254,7 +269,22 @@ def _worth_reusing(read: Future[_Secret] | None, in_use: bool) -> bool:
     return in_use and read.result() is not None
 
 
-def read_new_references(credentials: Sequence[CredentialItem]) -> SecretsRead:
+async def _until_reads_finish(reads: frozenset[Future[_Secret]]) -> None:
+    """_wait_while_reads_finish on the event loop, holding no thread while it waits."""
+    load_deadline: Final = time.monotonic() + CREDENTIAL_REFERENCE_LOAD_SECONDS
+    pending: frozenset[Future[_Secret]] = reads
+    while pending and (left := load_deadline - time.monotonic()) > 0:
+        finished, _ = await asyncio.wait(
+            {asyncio.wrap_future(read) for read in pending},
+            timeout=min(CREDENTIAL_REFERENCE_READ_SECONDS, left),
+            return_when=asyncio.FIRST_COMPLETED,
+        )
+        if not finished:
+            return
+        pending = frozenset(read for read in pending if not read.done())
+
+
+async def read_new_references(credentials: Sequence[CredentialItem]) -> SecretsRead:
     """Reads the secret manager references the loaded credentials do not hold yet and waits for them as a load would,
     by reference, with None for a read that has not finished. Called before the lock a load runs under, and handed to
     the load through loading_with."""
@@ -265,7 +295,7 @@ def read_new_references(credentials: Sequence[CredentialItem]) -> SecretsRead:
         {
             reference: name
             for reference, name in _new_names_by_reference(credentials, loaded_by_name)
-            if secret_manager_would_be_consulted(reference)
+            if _read_from_a_manager(reference)
         }
     )
     in_use: Final = frozenset(
@@ -280,7 +310,7 @@ def read_new_references(credentials: Sequence[CredentialItem]) -> SecretsRead:
             }
         )
         reads: Final = MappingProxyType({reference: _PENDING_READS[reference] for reference in new_names})
-    _wait_while_reads_finish(frozenset(reads.values()))
+    await _until_reads_finish(frozenset(reads.values()))
     return MappingProxyType({reference: read.result() if read.done() else None for reference, read in reads.items()})
 
 
@@ -298,7 +328,7 @@ async def read_new_stored_references(
             for row in stored
             if credential_names is None or row.credential_name in credential_names
         )
-        return await asyncio.to_thread(read_new_references, credentials)
+        return await read_new_references(credentials)
     except Exception as e:  # noqa: BLE001  # the load that follows reads them itself
         verbose_proxy_logger.warning("Reading new credential references failed with %s", type(e).__name__)
         return None
@@ -382,7 +412,7 @@ def _holds_an_unread_new_reference(
     credential: CredentialItem, loaded: CredentialItem, secrets: SecretsRead, read_first: SecretsRead
 ) -> bool:
     return any(
-        reference not in read_first and secrets.get(reference) is None and secret_manager_would_be_consulted(reference)
+        reference not in read_first and secrets.get(reference) is None and _read_from_a_manager(reference)
         for reference in _new_references(credential, loaded)
     )
 
