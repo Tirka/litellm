@@ -377,8 +377,7 @@ async def _missing_models_after_read_through(
     _, missing = validate_models_exist(model_names=model_names, llm_router=llm_router)
     if not missing:
         return ()
-    for name in missing:
-        await model_registry_read_through.attempt(name)
+    _ = await asyncio.gather(*(model_registry_read_through.attempt(name) for name in missing))
     _, still_missing = validate_models_exist(model_names=model_names, llm_router=proxy_server.llm_router)
     return tuple(still_missing)
 

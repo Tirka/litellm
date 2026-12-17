@@ -32,6 +32,8 @@ from litellm.litellm_core_utils.credential_accessor import CredentialAccessor
 from litellm.proxy.common_utils.encrypt_decrypt_utils import decrypt_value_helper
 
 if TYPE_CHECKING:
+    from contextlib import AbstractAsyncContextManager
+
     from prisma import models as prisma_models
     from prisma.types import (
         LiteLLM_AgentsTableInclude,
@@ -41,8 +43,10 @@ if TYPE_CHECKING:
     )
 
     from litellm.integrations.custom_guardrail import CustomGuardrail
+    from litellm.proxy.common_utils.credential_hydration import SecretsRead
     from litellm.repositories.prisma_protocols import TableActions
     from litellm.types.agents import AgentResponse
+    from litellm.types.utils import CredentialItem
     from litellm.types.vector_stores import LiteLLM_ManagedVectorStore, LiteLLM_ManagedVectorStoreIndex
 
     _ModelTable: TypeAlias = TableActions[prisma_models.LiteLLM_ProxyModelTable]
@@ -57,16 +61,11 @@ READ_THROUGH_MAX_WAIT_SECONDS: Final = 1.0
 
 VectorStoreIndexLookup: TypeAlias = Literal["managed", "unmanaged", "unknown"]
 
-_MODEL_READ_THROUGH_DB_WORK: Final = asyncio.Lock()
-_EVERY_MODEL_RELOADS: Final = asyncio.Lock()
-
 
 class RegistryReadThrough:
     __slots__ = (
         "_is_loaded",
-        "_key_locks",
         "_lock",
-        "_lock_per_key",
         "_max_resyncs_per_window",
         "_miss_ttl_seconds",
         "_recent_misses",
@@ -83,65 +82,85 @@ class RegistryReadThrough:
         miss_ttl_seconds: float = READ_THROUGH_MISS_TTL_SECONDS,
         max_resyncs_per_window: int = READ_THROUGH_MAX_RESYNCS_PER_WINDOW,
         resync_window_seconds: float = READ_THROUGH_RESYNC_WINDOW_SECONDS,
-        lock_per_key: bool = False,
     ) -> None:
-        """With `lock_per_key`, resyncs of different keys run at once and only resyncs of one key queue."""
         self._resync = resync
         self._is_loaded = is_loaded
         self._miss_ttl_seconds = miss_ttl_seconds
         self._max_resyncs_per_window = max_resyncs_per_window
         self._resync_window_seconds = resync_window_seconds
         self._lock = asyncio.Lock()
-        self._lock_per_key = lock_per_key
-        self._key_locks: weakref.WeakValueDictionary[str, asyncio.Lock] = weakref.WeakValueDictionary()
         self._recent_misses = InMemoryCache(max_size_in_memory=1000)
         self._window_started_at = float("-inf")
         self._window_resyncs = 0
 
-    def _consume_resync_budget(self) -> bool:
+    def _consume_resync_budget(self, key: str) -> bool:
         now: Final = time.monotonic()
         if now - self._window_started_at >= self._resync_window_seconds:
             self._window_started_at = now
             self._window_resyncs = 0
         if self._window_resyncs >= self._max_resyncs_per_window:
+            verbose_proxy_logger.warning(
+                "registry read-through for %r skipped: resync budget of %s per %ss exhausted",
+                key,
+                self._max_resyncs_per_window,
+                self._resync_window_seconds,
+            )
             return False
         self._window_resyncs += 1
         return True
 
-    def _lock_for(self, key: str) -> asyncio.Lock:
-        if not self._lock_per_key:
-            return self._lock
-        held: Final = self._key_locks.get(key)
-        if held is not None:
-            return held
-        lock: Final = asyncio.Lock()
-        self._key_locks[key] = lock
-        return lock
+    def _needs_a_resync(self, key: str) -> bool | None:
+        """Under the lock: None to resync, or the result when no resync is needed or the budget is spent."""
+        if self._recent_misses.get_cache(key) is not None:
+            return False
+        if self._is_loaded(key):
+            return True
+        return None if self._consume_resync_budget(key) else False
+
+    async def _found(self, key: str, resync: Awaitable[bool]) -> bool:
+        try:
+            found: Final = await resync
+        except Exception as e:  # noqa: BLE001  # a failed read-through must surface the original miss error, not a 500
+            verbose_proxy_logger.warning("registry read-through for %r failed: %s", key, e)
+            return False
+        if not found:
+            self._recent_misses.set_cache(key, True, ttl=self._miss_ttl_seconds)
+        return found
 
     async def attempt(self, key: str) -> bool:
         if self._recent_misses.get_cache(key) is not None:
             return False
-        async with self._lock_for(key):
-            if self._recent_misses.get_cache(key) is not None:
-                return False
-            if self._is_loaded(key):
-                return True
-            if not self._consume_resync_budget():
-                verbose_proxy_logger.warning(
-                    "registry read-through for %r skipped: resync budget of %s per %ss exhausted",
-                    key,
-                    self._max_resyncs_per_window,
-                    self._resync_window_seconds,
-                )
-                return False
-            try:
-                found: Final = await self._resync(key)
-            except Exception as e:  # noqa: BLE001  # a failed read-through must surface the original miss error, not a 500
-                verbose_proxy_logger.warning("registry read-through for %r failed: %s", key, e)
-                return False
-            if not found:
-                self._recent_misses.set_cache(key, True, ttl=self._miss_ttl_seconds)
-            return found
+        async with self._lock:
+            settled: Final = self._needs_a_resync(key)
+            return settled if settled is not None else await self._found(key, self._resync(key))
+
+
+class _ModelRegistryReadThrough(RegistryReadThrough):
+    """With a secret manager set, a model whose rows name stored credentials waits for their secrets outside the lock
+    every model read-through shares, holding a lock of its own, then is looked up again and installed under the shared
+    lock. Other models resync as RegistryReadThrough does, waiting on no secret."""
+
+    __slots__ = ("_model_locks",)
+
+    def __init__(self) -> None:
+        super().__init__(resync=_resync_model_deployments, is_loaded=_model_is_loaded)
+        self._model_locks: weakref.WeakValueDictionary[str, asyncio.Lock] = weakref.WeakValueDictionary()
+
+    async def attempt(self, key: str) -> bool:
+        if self._recent_misses.get_cache(key) is not None:
+            return False
+        async with self._model_locks.setdefault(key, asyncio.Lock()):
+            async with self._lock:
+                settled: Final = self._needs_a_resync(key)
+                if settled is not None:
+                    return settled
+                credentials: Final = await _credentials_to_read_first(key)
+                if not credentials:
+                    async with _loading_with(None):
+                        return await self._found(key, self._resync(key))
+            read_first: Final = await _read_first(key, credentials)
+            async with self._lock, _loading_with(read_first):
+                return self._is_loaded(key) or await self._found(key, self._resync(key))
 
 
 class ThrottledTableReload:
@@ -205,29 +224,58 @@ def _db_backed_registries_enabled(object_type: str) -> bool:
 
 
 async def _resync_model_deployments(model_name: str) -> bool:
-    """Looks up and installs under one lock every model read-through shares, and waits outside it for the secrets of
-    the credentials the models name."""
     from litellm.proxy import proxy_server
-    from litellm.proxy.common_utils.credential_hydration import loading_with, read_new_references, stored_credentials
     from litellm.repositories.model_repository import ModelRepository
 
     if not _db_backed_registries_enabled("models"):
         return False
     prisma_client: Final = proxy_server.prisma_client
     assert prisma_client is not None
-    async with _MODEL_READ_THROUGH_DB_WORK:
-        rows: Final = await _find_rows_by_name_or_id(model_name, ModelRepository(prisma_client).table)
-        named: Final = await stored_credentials(prisma_client, _credential_names(rows)) if rows else None
+    rows: Final = await _find_rows_by_name_or_id(model_name, ModelRepository(prisma_client).table)
     if not rows:
         return False
-    read_first: Final = None if named is None else await read_new_references(named, running_too=True)
-    async with _MODEL_READ_THROUGH_DB_WORK, loading_with(read_first), proxy_server.DB_RECONCILE_LOCK:
+    async with proxy_server.DB_RECONCILE_LOCK:
         outcome: Final = await _install_model_rows(rows, _always)
     if outcome in ("no_router", "auto_router"):
-        async with _EVERY_MODEL_RELOADS:
-            if not _model_is_loaded(model_name):
-                await _reload_every_model()
+        await _reload_every_model()
     return outcome == "loaded" or _model_is_loaded(model_name)
+
+
+async def _credentials_to_read_first(model_name: str) -> "tuple[CredentialItem, ...]":
+    """The stored credentials a model's rows name, looked up once any running load has finished; empty without a secret
+    manager or when they cannot be looked up."""
+    from litellm.proxy import proxy_server
+    from litellm.proxy.common_utils.credential_hydration import stored_credentials
+    from litellm.repositories.model_repository import ModelRepository
+
+    prisma_client: Final = proxy_server.prisma_client
+    if litellm.secret_manager_client is None or prisma_client is None or not _db_backed_registries_enabled("models"):
+        return ()
+    try:
+        async with proxy_server.DB_RECONCILE_LOCK:
+            rows: Final = await _find_rows_by_name_or_id(model_name, ModelRepository(prisma_client).table)
+            return await stored_credentials(prisma_client, _credential_names(rows)) or ()
+    except Exception as e:  # noqa: BLE001  # the resync that follows looks the model up itself
+        verbose_proxy_logger.warning(
+            "registry read-through for %r could not look up its credentials: %s", model_name, e
+        )
+        return ()
+
+
+async def _read_first(model_name: str, credentials: "tuple[CredentialItem, ...]") -> "SecretsRead | None":
+    from litellm.proxy.common_utils.credential_hydration import read_new_references
+
+    try:
+        return await read_new_references(credentials, running_too=True)
+    except Exception as e:  # noqa: BLE001  # the install that follows reads them in the background
+        verbose_proxy_logger.warning("registry read-through for %r could not read credentials first: %s", model_name, e)
+        return None
+
+
+def _loading_with(read_first: "SecretsRead | None") -> "AbstractAsyncContextManager[None]":
+    from litellm.proxy.common_utils.credential_hydration import loading_with
+
+    return loading_with(read_first)
 
 
 async def resync_model_deployments_by_ids(model_ids: tuple[str, ...]) -> None:
@@ -514,9 +562,7 @@ def _vector_store_is_loaded(vector_store_name: str) -> bool:
     return _vector_store_from_registry(vector_store_name) is not None
 
 
-model_registry_read_through: Final = RegistryReadThrough(
-    resync=_resync_model_deployments, is_loaded=_model_is_loaded, lock_per_key=True
-)
+model_registry_read_through: Final = _ModelRegistryReadThrough()
 guardrail_registry_read_through: Final = RegistryReadThrough(resync=_resync_guardrails, is_loaded=_guardrail_is_loaded)
 agent_registry_read_through: Final = RegistryReadThrough(resync=_resync_agents, is_loaded=_agent_is_loaded)
 vector_store_index_table_reload: Final = ThrottledTableReload(reload=_reload_vector_store_indexes)

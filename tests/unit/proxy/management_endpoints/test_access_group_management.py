@@ -2193,3 +2193,33 @@ async def test_an_access_group_set_by_model_names_alone_reports_those_names_in_t
         )
 
     assert response.model_names == ["gpt-stays", "gpt-joins"]
+
+
+@pytest.mark.asyncio
+async def test_an_access_group_save_reads_through_its_missing_models_together(monkeypatch: pytest.MonkeyPatch):
+    import asyncio
+
+    import litellm.proxy.proxy_server as proxy_server
+    from litellm.proxy.common_utils import registry_read_through
+    from litellm.proxy.management_endpoints.model_access_group_management_endpoints import (
+        _missing_models_after_read_through,
+    )
+
+    started: list[str] = []
+    every_one_started = asyncio.Event()
+
+    async def attempt(name: str) -> bool:
+        started.append(name)
+        if len(started) == 3:
+            every_one_started.set()
+        await asyncio.wait_for(every_one_started.wait(), timeout=2)
+        return True
+
+    router = MagicMock()
+    router.registry.return_value.names.return_value = ()
+    monkeypatch.setattr(registry_read_through, "model_registry_read_through", SimpleNamespace(attempt=attempt))
+    monkeypatch.setattr(proxy_server, "llm_router", router)
+
+    missing = await _missing_models_after_read_through(("model-a", "model-b", "model-c"), router)
+
+    assert (started, missing) == (["model-a", "model-b", "model-c"], ("model-a", "model-b", "model-c"))

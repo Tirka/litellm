@@ -380,7 +380,11 @@ async def read_new_stored_references(
     prisma_client: PrismaClient, credential_names: Collection[str] | None = None
 ) -> SecretsRead | None:
     """read_new_references over stored_credentials, also waiting, when `credential_names` is given, for a running read
-    of a reference they hold that has never given a secret."""
+    of a reference they hold that has never given a secret. Inside loading_with, the reads it was handed, reading
+    nothing."""
+    handed: Final = _READ_FIRST.get()
+    if handed is not None:
+        return handed
     credentials: Final = await stored_credentials(prisma_client, credential_names)
     if credentials is None:
         return None
