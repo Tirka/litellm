@@ -13,12 +13,13 @@ import threading
 import time
 import uuid
 from collections.abc import Iterator, Mapping
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
 from dataclasses import dataclass, field
 from pathlib import Path
 from types import MappingProxyType
 from typing import Final
-from urllib.parse import parse_qs, urlsplit
+from urllib.parse import parse_qs, unquote, urlsplit
 
 import httpx
 import pytest
@@ -65,6 +66,7 @@ _CAPPED_NAMES: Final = tuple(f"CREDENTIAL_REF_CAPPED_{index}" for index in range
 _CAPPED_READ_SECONDS: Final = 3.0
 _LOAD_CAP_SECONDS: Final = 30
 _HUNG: Final = "CREDENTIAL_REF_HUNG_KEY"
+_READ_WAIT_SECONDS: Final = 5
 _SAVED_WHILE_DOWN: Final = MappingProxyType(
     {kind: f"CREDENTIAL_REF_SAVED_WHILE_{kind.upper()}" for kind in ("paused", "sealed", "erroring")}
 )
@@ -81,6 +83,9 @@ _HOSTED: Final = (
     *_SAVED_WHILE_DOWN.values(),
 )
 _ACTIONS_REQUEST_TOKEN: Final = "integration-actions-request"
+_CONJUR_ACCOUNT: Final = "integration"
+_CONJUR_USER: Final = "integration-proxy"
+_CONJUR_API_KEY: Final = "integration-conjur-api-key"
 _BEDROCK_MODEL: Final = "us.anthropic.claude-sonnet-5-5"
 _AMBIENT_KEY: Final = "ambient-openai-key"
 
@@ -170,6 +175,31 @@ class _Vault:
 
 
 @dataclass(frozen=True, slots=True)
+class _Conjur:
+    """The CyberArk Conjur login and variable reads an ``os.environ/<NAME>`` reference makes, over Vault's secrets."""
+
+    secrets: dict[str, str]
+    logins: list[str] = field(default_factory=list)
+
+    def respond(self, request: Request) -> Reply:
+        if (request.method, request.target) == ("POST", f"/authn/{_CONJUR_ACCOUNT}/{_CONJUR_USER}/authenticate"):
+            if request.body != _CONJUR_API_KEY.encode():
+                return Reply(status=401, body=b"")
+            self.logins.append(request.target)
+            token: Final = {"protected": "conjur", "payload": uuid.uuid4().hex, "signature": "integration"}
+            return Reply(body=json.dumps(token).encode())
+        prefix: Final = f"/secrets/{_CONJUR_ACCOUNT}/variable/"
+        if request.method != "GET" or not request.target.startswith(prefix):
+            return Reply(status=404, body=b"")
+        if not request.headers.get("authorization", "").startswith('Token token="'):
+            return Reply(status=401, body=b"")
+        name: Final = unquote(request.target.removeprefix(prefix))
+        if name not in self.secrets:
+            return Reply(status=404, body=b"")
+        return Reply(body=self.secrets[name].encode(), content_type="text/plain")
+
+
+@dataclass(frozen=True, slots=True)
 class _IdentityProvider:
     """The GitHub Actions ID token endpoint an ``oidc/github/<audience>`` value reads."""
 
@@ -240,6 +270,7 @@ def _marker_in(body: bytes) -> str:
 class _Rig:
     owned: OwnedProxy
     vault: _Vault
+    conjur: _Conjur
     identity: _IdentityProvider
     provider: _Provider
     provider_url: str
@@ -279,17 +310,19 @@ def _running_rig(
     secret_manager: bool = True,
     client_timeout: float = 15,
     vault_cache_seconds: int = 1,
+    cyberark: bool = False,
 ) -> Iterator[_Rig]:
     assert os.environ.get("LITELLM_LICENSE"), "LITELLM_LICENSE must be set: HashiCorp Vault is an enterprise feature"
     vault: Final = _Vault()
     vault.rotate_aws_keys()
     vault.rotate_bearer()
     vault.secrets.update({_REGION: "eu-central-1", _UNHOSTED: "never-read-from-vault"})
+    conjur: Final = _Conjur(vault.secrets)
     identity: Final = _IdentityProvider()
     provider: Final = _Provider(vault, identity, unhosted_key=f"environment-key-{uuid.uuid4().hex}")
     secret_manager_settings: Final = (
         {
-            "key_management_system": "hashicorp_vault",
+            "key_management_system": "cyberark" if cyberark else "hashicorp_vault",
             "key_management_settings": {"access_mode": "read_only", "hosted_keys": list(_HOSTED)},
         }
         if secret_manager
@@ -312,6 +345,7 @@ def _running_rig(
     with (
         gateway_from_environment() as gateway,
         wire_server(vault.respond) as vault_wire,
+        wire_server(conjur.respond) as conjur_wire,
         wire_server(identity.respond) as identity_wire,
         wire_server(provider.respond) as provider_wire,
         owned_proxy_process(
@@ -322,6 +356,11 @@ def _running_rig(
                 "HCP_VAULT_APPROLE_ROLE_ID": _ROLE_ID,
                 "HCP_VAULT_APPROLE_SECRET_ID": _ROLE_SECRET,
                 "HCP_VAULT_REFRESH_INTERVAL": str(vault_cache_seconds),
+                "CYBERARK_API_BASE": conjur_wire.url,
+                "CYBERARK_ACCOUNT": _CONJUR_ACCOUNT,
+                "CYBERARK_USERNAME": _CONJUR_USER,
+                "CYBERARK_API_KEY": _CONJUR_API_KEY,
+                "CYBERARK_REFRESH_INTERVAL": str(vault_cache_seconds),
                 "ACTIONS_ID_TOKEN_REQUEST_URL": f"{identity_wire.url}/token",
                 "ACTIONS_ID_TOKEN_REQUEST_TOKEN": _ACTIONS_REQUEST_TOKEN,
                 "PROXY_CONFIG_RELOAD_INTERVAL_SECONDS": str(reload_seconds),
@@ -334,7 +373,7 @@ def _running_rig(
             client_timeout=client_timeout,
         ) as owned,
     ):
-        yield _Rig(owned, vault, identity, provider, provider_wire.url)
+        yield _Rig(owned, vault, conjur, identity, provider, provider_wire.url)
 
 
 @pytest.fixture(scope="module")
@@ -950,3 +989,71 @@ def test_a_hung_credential_read_never_holds_up_a_model_whose_cached_vault_secret
 
         assert_not_delayed_by(during, control=control, injected_delay=_RELOAD_SECONDS)
         assert sent == (200, rig.vault.secrets[_BEARER])
+
+
+def _plain_save(rig: _Rig, scenario: Scenario) -> float:
+    name: Final = f"credential-reference-{uuid.uuid4().hex}"
+    scenario.cleanups.callback(_delete_credential, rig.proxy, name)
+    saved: Final = timed(
+        lambda: rig.proxy.request("POST", "/credentials", _body(name, {"api_key": "plain"}, "openai"), headers=_CLOSE)
+    )
+    assert saved.value.status_code == 200, saved.value.text
+    return saved.seconds
+
+
+def _plain_save_seconds(rig: _Rig, scenario: Scenario, seconds: float) -> tuple[float, ...]:
+    until: Final = time.monotonic() + seconds
+    taken: Final[list[float]] = []
+    while time.monotonic() < until:
+        taken.append(_plain_save(rig, scenario))
+        time.sleep(0.1)
+    return tuple(taken)
+
+
+def _saves_while_a_vault_read_hangs(rig: _Rig, scenario: Scenario, seconds: float) -> tuple[tuple[float, ...], int]:
+    """Plain credential saves made while another save, and the loads that pick it up, wait on a Vault read that hangs."""
+    hung: Final = f"credential-reference-{uuid.uuid4().hex}"
+    scenario.cleanups.callback(_delete_credential, rig.proxy, hung)
+    with rig.vault.hanging_reads_of(_HUNG), ThreadPoolExecutor(max_workers=1) as saving:
+        hung_save: Final = saving.submit(
+            rig.proxy.request, "POST", "/credentials", _body(hung, {"api_key": _reference(_HUNG)}, "openai")
+        )
+        eventually(lambda: tuple(rig.vault.unanswered), lambda unanswered: _HUNG in unanswered, seconds=15)
+        during: Final = _plain_save_seconds(rig, scenario, seconds)
+        return during, hung_save.result(timeout=60).status_code
+
+
+def test_a_plain_credential_save_never_waits_behind_a_save_whose_vault_read_hangs(tmp_path: Path) -> None:
+    with _running_rig(tmp_path, reload_seconds=3600, workers=1) as rig, rig.proxy.scenario() as scenario:
+        control: Final = _plain_save_seconds(rig, scenario, 1)
+        during, hung_status = _saves_while_a_vault_read_hangs(rig, scenario, _READ_WAIT_SECONDS)
+
+        assert_not_delayed_by(during, control=control, injected_delay=_READ_WAIT_SECONDS / 2)
+        assert hung_status == 200
+
+
+def test_a_worker_loading_a_credential_saved_on_another_worker_never_holds_up_its_saves_while_vault_hangs(
+    tmp_path: Path,
+) -> None:
+    with _running_rig(tmp_path, _RELOAD_SECONDS, workers=2) as rig, rig.proxy.scenario() as scenario:
+        control: Final = _plain_save_seconds(rig, scenario, 2 * _RELOAD_SECONDS)
+        during, hung_status = _saves_while_a_vault_read_hangs(
+            rig, scenario, 2 * _READ_WAIT_SECONDS + 2 * _RELOAD_SECONDS
+        )
+
+        assert_not_delayed_by(during, control=control, injected_delay=_READ_WAIT_SECONDS / 2)
+        assert hung_status == 200
+
+
+def test_a_credential_kept_in_cyberark_serves_its_secret_as_stored_and_follows_a_rotation(tmp_path: Path) -> None:
+    with _running_rig(tmp_path, _RELOAD_SECONDS, workers=2, cyberark=True) as rig, rig.proxy.scenario() as scenario:
+        model: Final = _openai_model(
+            rig, scenario, _credential(rig, scenario, {"api_key": _reference(_BEARER)}, "openai")
+        )
+        first: Final = rig.vault.secrets[_BEARER]
+        served_first: Final = rig.settles_on(model, (200, first))
+
+        rig.vault.secrets[_BEARER] = "4815162342"
+        served_rotated: Final = rig.settles_on(model, (200, "4815162342"))
+
+        assert (served_first, served_rotated, bool(rig.conjur.logins)) == (True, True, True)

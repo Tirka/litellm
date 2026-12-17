@@ -1,3 +1,4 @@
+import asyncio
 import threading
 from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor
@@ -12,7 +13,9 @@ from litellm.proxy.common_utils import credential_hydration
 from litellm.proxy.common_utils.credential_hydration import (
     effective_server_owned_wif_fields,
     hydrate_named_credential_authoritative,
+    loading_with,
     named_credential_wif_fields,
+    read_new_references,
     resolved_credentials,
 )
 from litellm.constants import CREDENTIAL_REFERENCE_READERS
@@ -471,3 +474,97 @@ def test_a_name_the_secret_manager_is_not_asked_for_resolves_while_every_reader_
         answer.set()
 
     assert served.credential_values == {"aws_access_key_id": "AKIA-local"}
+
+
+@pytest.mark.asyncio
+async def test_a_load_handed_the_reads_made_before_it_serves_them_and_never_waits_again(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    answer: Final = threading.Event()
+
+    def read(reference: str) -> str:
+        if reference.endswith("_HUNG"):
+            answer.wait(timeout=60)
+        return f"secret of {reference}"
+
+    monkeypatch.setattr(credential_hydration, "get_secret", read)
+    monkeypatch.setattr(credential_hydration, "CREDENTIAL_REFERENCE_READ_SECONDS", 0.2)
+    monkeypatch.setattr(litellm, "credential_list", [])
+    _secret_manager_holding(monkeypatch)
+    credential: Final = _bedrock_credential(
+        aws_access_key_id="os.environ/HYDRATION_TEST_READ_FIRST_HUNG",
+        aws_region_name="os.environ/HYDRATION_TEST_READ_FIRST_QUICK",
+    )
+
+    saved_meanwhile: Final = CredentialItem(
+        credential_name="saved-meanwhile",
+        credential_values={"aws_secret_access_key": "os.environ/HYDRATION_TEST_SAVED_MEANWHILE_HUNG"},
+        credential_info={},
+    )
+
+    try:
+        read_first: Final = await asyncio.to_thread(read_new_references, (credential,))
+        monkeypatch.setattr(credential_hydration, "CREDENTIAL_REFERENCE_READ_SECONDS", 60)
+        async with loading_with(read_first):
+            loaded: Final = await asyncio.wait_for(
+                asyncio.to_thread(resolved_credentials, (credential, saved_meanwhile)), timeout=10
+            )
+    finally:
+        answer.set()
+
+    assert (dict(read_first), tuple(each.credential_values for each in loaded)) == (
+        {
+            "os.environ/HYDRATION_TEST_READ_FIRST_HUNG": None,
+            "os.environ/HYDRATION_TEST_READ_FIRST_QUICK": "secret of os.environ/HYDRATION_TEST_READ_FIRST_QUICK",
+        },
+        (
+            {
+                "aws_access_key_id": "os.environ/HYDRATION_TEST_READ_FIRST_HUNG",
+                "aws_region_name": "secret of os.environ/HYDRATION_TEST_READ_FIRST_QUICK",
+            },
+            {"aws_secret_access_key": "os.environ/HYDRATION_TEST_SAVED_MEANWHILE_HUNG"},
+        ),
+    )
+
+
+def test_a_load_waiting_on_the_secret_manager_never_holds_up_another_load(monkeypatch: pytest.MonkeyPatch):
+    hung_read_started: Final = threading.Event()
+    answer: Final = threading.Event()
+
+    def read(reference: str) -> str:
+        if reference == "os.environ/HYDRATION_TEST_WAITED_HUNG":
+            hung_read_started.set()
+            answer.wait(timeout=60)
+        return f"secret of {reference}"
+
+    monkeypatch.setattr(credential_hydration, "get_secret", read)
+    monkeypatch.setattr(credential_hydration, "CREDENTIAL_REFERENCE_READ_SECONDS", 30)
+    monkeypatch.setattr(litellm, "credential_list", [])
+    _secret_manager_holding(monkeypatch)
+    waiting: Final = CredentialItem(
+        credential_name="waiting",
+        credential_values={"api_key": "os.environ/HYDRATION_TEST_WAITED_HUNG"},
+        credential_info={},
+    )
+    other: Final = CredentialItem(
+        credential_name="other",
+        credential_values={"api_key": "os.environ/HYDRATION_TEST_WAITED_QUICK"},
+        credential_info={},
+    )
+
+    try:
+        with ThreadPoolExecutor(max_workers=2) as callers:
+            waiting_load: Final = callers.submit(resolved_credentials, (waiting,))
+            assert hung_read_started.wait(timeout=10)
+            (other_loaded,) = callers.submit(resolved_credentials, (other,)).result(timeout=5)
+            still_waiting: Final = not waiting_load.done()
+            answer.set()
+            (waiting_loaded,) = waiting_load.result(timeout=10)
+    finally:
+        answer.set()
+
+    assert (still_waiting, other_loaded.credential_values, waiting_loaded.credential_values) == (
+        True,
+        {"api_key": "secret of os.environ/HYDRATION_TEST_WAITED_QUICK"},
+        {"api_key": "secret of os.environ/HYDRATION_TEST_WAITED_HUNG"},
+    )

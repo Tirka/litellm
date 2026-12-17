@@ -4932,6 +4932,48 @@ async def test_ProxyConfig_get_credentials_keeps_serving_while_the_secret_manage
 
 
 @pytest.mark.asyncio
+async def test_ProxyConfig_add_deployment_reads_a_new_reference_before_taking_the_reconcile_lock(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from litellm.integrations.custom_secret_manager import CustomSecretManager
+    from litellm.litellm_core_utils.credential_accessor import CredentialAccessor
+    from litellm.proxy import proxy_server
+    from litellm.types.secret_managers.main import KeyManagementSettings, KeyManagementSystem
+
+    lock_held_at_each_read: list[bool] = []
+
+    class _RecordsTheReconcileLock(CustomSecretManager):
+        async def async_read_secret(self, secret_name, optional_params=None, timeout=None):
+            raise NotImplementedError
+
+        def sync_read_secret(self, secret_name, optional_params=None, timeout=None):
+            lock_held_at_each_read.append(proxy_server.DB_RECONCILE_LOCK.locked())
+            return "sk-from-manager"
+
+    pc = ProxyConfig()
+    fake_prisma = MagicMock()
+    fake_prisma.db.litellm_credentialstable.find_many = AsyncMock(
+        return_value=[
+            CredentialItem.model_validate(
+                _encrypted_credential_row("openai-cred", "os.environ/CREDENTIAL_READ_BEFORE_LOCK_KEY")
+            )
+        ]
+    )
+    _stub_add_deployment_collaborators(monkeypatch, pc, fake_prisma)
+    monkeypatch.setattr(proxy_server, "general_settings", {"supported_db_objects": ["mcp"]})
+    monkeypatch.setattr(litellm, "secret_manager_client", _RecordsTheReconcileLock())
+    monkeypatch.setattr(litellm, "_key_management_system", KeyManagementSystem.CUSTOM)
+    monkeypatch.setattr(litellm, "_key_management_settings", KeyManagementSettings(access_mode="read_only"))
+
+    await pc.add_deployment(prisma_client=fake_prisma, proxy_logging_obj=MagicMock())
+
+    assert (lock_held_at_each_read[:1], CredentialAccessor.get_credential_values("openai-cred")) == (
+        [False],
+        {"api_key": "sk-from-manager"},
+    )
+
+
+@pytest.mark.asyncio
 async def test_ProxyConfig_get_credentials_reads_from_writer_not_replica(monkeypatch: pytest.MonkeyPatch) -> None:
     from litellm.litellm_core_utils.credential_accessor import CredentialAccessor
     from litellm.proxy.db.prisma_client import PrismaWrapper

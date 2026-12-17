@@ -601,6 +601,8 @@ from litellm.proxy.common_utils.config_sync_pubsub import ConfigSyncSubscriber
 from litellm.proxy.common_utils.credential_hydration import (
     decrypted_or_stored,
     environment_reference,
+    loading_with,
+    read_new_stored_references,
     resolved_credentials,
 )
 from litellm.proxy.common_utils.custom_openapi_spec import JsonObject
@@ -8889,7 +8891,7 @@ class ProxyConfig:
         if not ui_settings_already_synced:
             await sync_ui_settings_to_general_settings(prisma_client)
 
-        async with DB_RECONCILE_LOCK:
+        async with loading_with(await read_new_stored_references(prisma_client)), DB_RECONCILE_LOCK:
             return await self.add_deployment_locked(
                 prisma_client=prisma_client,
                 proxy_logging_obj=proxy_logging_obj,

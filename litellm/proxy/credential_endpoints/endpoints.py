@@ -55,7 +55,9 @@ from litellm.proxy.common_utils.credential_hydration import (
     decrypted_credential,
     environment_reference,
     hydrate_named_credential_authoritative,
+    loading_with,
     named_credential_wif_fields,
+    read_new_references,
     resolved_credentials,
     stored_credential_provider,
 )
@@ -418,7 +420,8 @@ async def create_credential(
         credentials_dict_jsonified: Final = cast(  # cast-ok: deep-copies a model_dump, so keys are str
             "dict[str, object]", jsonify_object(credentials_dict)
         )
-        async with DB_RECONCILE_LOCK:
+        read_first: Final = await asyncio.to_thread(read_new_references, (processed_credential,))
+        async with loading_with(read_first), DB_RECONCILE_LOCK:
             try:
                 await CredentialsRepository(prisma_client).create(
                     data={
@@ -1072,7 +1075,11 @@ async def update_credential(
                 detail={"error": CommonProxyErrors.db_not_connected_error.value},
             )
         credentials_repository: Final = CredentialsRepository(WriterPinnedClient(prisma_client.db))
-        async with DB_RECONCILE_LOCK:
+        read_first: Final = await asyncio.to_thread(
+            read_new_references,
+            (CredentialItem(credential_name=credential_name, credential_values=requested_values, credential_info={}),),
+        )
+        async with loading_with(read_first), DB_RECONCILE_LOCK:
             db_credential: Final = await credentials_repository.find_by_name(credential_name)
             if db_credential is None:
                 raise _not_found_unless_config_defined(credential_name, "Credential not found in DB.")

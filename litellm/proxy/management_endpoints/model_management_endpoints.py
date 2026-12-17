@@ -88,6 +88,8 @@ from litellm.proxy.common_utils.config_sync_pubsub import (
 from litellm.proxy.common_utils.credential_hydration import (
     effective_server_owned_wif_fields,
     hydrate_named_credential,
+    loading_with,
+    read_new_stored_references,
     submitted_litellm_params,
     write_touches_federation_surface,
 )
@@ -4517,7 +4519,7 @@ async def clear_cache() -> ReconcileOutcome:
         verbose_proxy_logger.debug("llm_router or prisma_client is None, skipping cache clear")
         return ReconcileOutcome(still_desired=None, live_after=None)
 
-    async with DB_RECONCILE_LOCK:
+    async with loading_with(await read_new_stored_references(prisma_client)), DB_RECONCILE_LOCK:
         try:
             verbose_proxy_logger.debug("Reconciling DB models, preserving config models")
 
