@@ -1,7 +1,7 @@
 import asyncio
 import threading
 from collections.abc import Callable
-from concurrent.futures import Future, ThreadPoolExecutor
+from concurrent.futures import Future, ThreadPoolExecutor, wait
 from itertools import chain, repeat
 from typing import Final
 from unittest.mock import AsyncMock, MagicMock, patch
@@ -285,47 +285,73 @@ def test_an_oidc_reference_is_left_as_written_and_never_read(reference: str, mon
     assert (served.credential_values, reads) == ({"api_key": reference}, [])
 
 
+class _ReadsPacedByTheLoad:
+    """A secret manager that answers one read each time a load waits, and a clock that moves a second per wait."""
+
+    def __init__(self) -> None:
+        self.now = 0.0
+        self._turns = threading.Semaphore(0)
+
+    def monotonic(self) -> float:
+        return self.now
+
+    def read(self, reference: str) -> str:
+        assert self._turns.acquire(timeout=60), "No load waited for this read"
+        return f"secret of {reference}"
+
+    def wait(
+        self, reads: frozenset[Future[str | None]], timeout: float, return_when: str
+    ) -> tuple[set[Future[str | None]], set[Future[str | None]]]:
+        self.now += 1.0
+        self._turns.release()
+        return wait(reads, timeout=timeout, return_when=return_when)
+
+    def answer_every_read(self) -> None:
+        for _ in range(CREDENTIAL_REFERENCE_READERS):
+            self._turns.release()
+
+
+def _paced_by_the_load(monkeypatch: pytest.MonkeyPatch) -> _ReadsPacedByTheLoad:
+    paced: Final = _ReadsPacedByTheLoad()
+    monkeypatch.setattr(credential_hydration, "time", paced)
+    monkeypatch.setattr(credential_hydration, "wait", paced.wait)
+    monkeypatch.setattr(credential_hydration, "get_secret", paced.read)
+    monkeypatch.setattr(litellm, "credential_list", [])
+    _secret_manager_holding(monkeypatch)
+    return paced
+
+
 def test_every_reference_arrives_from_a_secret_manager_that_answers_one_read_at_a_time(
     monkeypatch: pytest.MonkeyPatch,
 ):
-    one_at_a_time: Final = threading.Lock()
-
-    def read(reference: str) -> str:
-        with one_at_a_time:
-            threading.Event().wait(0.2)
-        return f"secret of {reference}"
-
-    monkeypatch.setattr(credential_hydration, "get_secret", read)
-    monkeypatch.setattr(credential_hydration, "CREDENTIAL_REFERENCE_READ_SECONDS", 1.0)
-    monkeypatch.setattr(litellm, "credential_list", [])
-    _secret_manager_holding(monkeypatch)
+    paced: Final = _paced_by_the_load(monkeypatch)
+    monkeypatch.setattr(credential_hydration, "CREDENTIAL_REFERENCE_READ_SECONDS", CREDENTIAL_REFERENCE_READERS - 1)
     written: Final = {f"key_{i}": f"os.environ/HYDRATION_TEST_IN_TURN_{i}" for i in range(CREDENTIAL_REFERENCE_READERS)}
 
-    (served,) = resolved_credentials((_bedrock_credential(**written),))
+    try:
+        (served,) = resolved_credentials((_bedrock_credential(**written),))
+    finally:
+        paced.answer_every_read()
 
     assert served.credential_values == {key: f"secret of {reference}" for key, reference in written.items()}
 
 
 def test_a_load_stops_waiting_for_a_slow_secret_manager_at_the_load_deadline(monkeypatch: pytest.MonkeyPatch):
-    one_at_a_time: Final = threading.Lock()
-
-    def read(reference: str) -> str:
-        with one_at_a_time:
-            threading.Event().wait(0.3)
-        return f"secret of {reference}"
-
-    monkeypatch.setattr(credential_hydration, "get_secret", read)
-    monkeypatch.setattr(credential_hydration, "CREDENTIAL_REFERENCE_READ_SECONDS", 1.0)
-    monkeypatch.setattr(credential_hydration, "CREDENTIAL_REFERENCE_LOAD_SECONDS", 0.5)
-    monkeypatch.setattr(litellm, "credential_list", [])
-    _secret_manager_holding(monkeypatch)
+    paced: Final = _paced_by_the_load(monkeypatch)
+    monkeypatch.setattr(credential_hydration, "CREDENTIAL_REFERENCE_READ_SECONDS", 30)
+    monkeypatch.setattr(credential_hydration, "CREDENTIAL_REFERENCE_LOAD_SECONDS", 2.5)
     written: Final = {
         f"key_{i}": f"os.environ/HYDRATION_TEST_PAST_LOAD_{i}" for i in range(CREDENTIAL_REFERENCE_READERS)
     }
 
-    (served,) = resolved_credentials((_bedrock_credential(**written),))
+    try:
+        (served,) = resolved_credentials((_bedrock_credential(**written),))
+    finally:
+        paced.answer_every_read()
 
-    assert set(served.credential_values.values()) & set(written.values())
+    assert sorted(value.startswith("secret of") for value in served.credential_values.values()) == sorted(
+        [True] * 3 + [False] * (CREDENTIAL_REFERENCE_READERS - 3)
+    )
 
 
 def _until_read(reference: str) -> bool:

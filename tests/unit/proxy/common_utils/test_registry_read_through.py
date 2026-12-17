@@ -1713,41 +1713,62 @@ async def test_resync_model_deployments_by_ids_installs_the_ordinary_rows_queued
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    ("litellm_params", "credentials_read"),
+    ("litellm_params", "read_before_the_load"),
     [
-        ({"model": "openai/gpt-4o", "litellm_credential_name": "openai-cred"}, frozenset({"openai-cred"})),
-        ({"model": "openai/gpt-4o", "api_key": "sk-its-own"}, frozenset()),
+        (
+            {"model": "openai/gpt-4o", "litellm_credential_name": "named-cred"},
+            ("os.environ/READ_THROUGH_TEST_NAMED",),
+        ),
+        ({"model": "openai/gpt-4o", "api_key": "sk-its-own"}, ()),
     ],
     ids=["model-naming-a-credential", "model-with-its-own-key"],
 )
 async def test_a_read_through_reads_the_references_of_only_the_credentials_its_models_name(
-    litellm_params: dict[str, str], credentials_read: frozenset[str], monkeypatch: pytest.MonkeyPatch
+    litellm_params: dict[str, str], read_before_the_load: tuple[str, ...], monkeypatch: pytest.MonkeyPatch
 ) -> None:
     from types import SimpleNamespace
-    from unittest.mock import AsyncMock, MagicMock
 
+    import litellm
     import litellm.proxy.proxy_server as proxy_server
     from litellm.proxy.common_utils import credential_hydration
     from litellm.proxy.common_utils.registry_read_through import _resync_model_deployments
+    from litellm.types.secret_managers.main import KeyManagementSettings
+    from litellm.types.utils import CredentialItem
 
-    asked: Final[list[frozenset[str]]] = []
+    read: Final[list[str]] = []
+    loads_found_read: Final[list[tuple[str, ...]]] = []
 
-    async def read_new_stored_references(prisma_client: object, credential_names: frozenset[str]) -> None:
-        asked.append(credential_names)
+    def get_secret(reference: str) -> str:
+        read.append(reference)
+        return f"secret of {reference}"
+
+    async def load_credentials(prisma_client: object) -> None:
+        loads_found_read.append(tuple(read))
 
     prisma_client: Final = MagicMock()
     prisma_client.db.litellm_proxymodeltable.find_many = AsyncMock(
         return_value=[SimpleNamespace(litellm_params=litellm_params)]
     )
+    prisma_client.db.litellm_credentialstable.find_many = AsyncMock(
+        return_value=[
+            CredentialItem(
+                credential_name=name, credential_values={"api_key": f"os.environ/{secret}"}, credential_info={}
+            )
+            for name, secret in (("named-cred", "READ_THROUGH_TEST_NAMED"), ("other-cred", "READ_THROUGH_TEST_OTHER"))
+        ]
+    )
     router: Final = MagicMock()
     router.registry.return_value.deployments.return_value = []
-    monkeypatch.setattr(credential_hydration, "read_new_stored_references", read_new_stored_references)
+    monkeypatch.setattr(credential_hydration, "get_secret", get_secret)
+    monkeypatch.setattr(litellm, "credential_list", [])
+    monkeypatch.setattr(litellm, "secret_manager_client", MagicMock())
+    monkeypatch.setattr(litellm, "_key_management_settings", KeyManagementSettings())
     monkeypatch.setattr(proxy_server, "prisma_client", prisma_client)
     monkeypatch.setattr(proxy_server, "store_model_in_db", True)
     monkeypatch.setattr(proxy_server, "llm_router", router)
     monkeypatch.setattr(proxy_server, "llm_model_list", None)
-    monkeypatch.setattr(proxy_server.proxy_config, "get_credentials", AsyncMock())
+    monkeypatch.setattr(proxy_server.proxy_config, "get_credentials", load_credentials)
     monkeypatch.setattr(proxy_server.proxy_config, "_add_deployment", lambda db_models: 0)
 
     assert await _resync_model_deployments("read-through-model") is True
-    assert asked == [credentials_read]
+    assert loads_found_read == [read_before_the_load]
