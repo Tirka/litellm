@@ -19,6 +19,7 @@ would pick a tier it has not loaded.
 
 import asyncio
 import time
+import weakref
 from collections.abc import Awaitable, Callable, Iterable, Mapping, Sequence
 from typing import TYPE_CHECKING, Final, Literal, TypeAlias
 
@@ -60,7 +61,9 @@ VectorStoreIndexLookup: TypeAlias = Literal["managed", "unmanaged", "unknown"]
 class RegistryReadThrough:
     __slots__ = (
         "_is_loaded",
+        "_key_locks",
         "_lock",
+        "_lock_per_key",
         "_max_resyncs_per_window",
         "_miss_ttl_seconds",
         "_recent_misses",
@@ -77,13 +80,17 @@ class RegistryReadThrough:
         miss_ttl_seconds: float = READ_THROUGH_MISS_TTL_SECONDS,
         max_resyncs_per_window: int = READ_THROUGH_MAX_RESYNCS_PER_WINDOW,
         resync_window_seconds: float = READ_THROUGH_RESYNC_WINDOW_SECONDS,
+        lock_per_key: bool = False,
     ) -> None:
+        """With `lock_per_key`, resyncs of different keys run at once and only resyncs of one key queue."""
         self._resync = resync
         self._is_loaded = is_loaded
         self._miss_ttl_seconds = miss_ttl_seconds
         self._max_resyncs_per_window = max_resyncs_per_window
         self._resync_window_seconds = resync_window_seconds
         self._lock = asyncio.Lock()
+        self._lock_per_key = lock_per_key
+        self._key_locks: weakref.WeakValueDictionary[str, asyncio.Lock] = weakref.WeakValueDictionary()
         self._recent_misses = InMemoryCache(max_size_in_memory=1000)
         self._window_started_at = float("-inf")
         self._window_resyncs = 0
@@ -98,10 +105,20 @@ class RegistryReadThrough:
         self._window_resyncs += 1
         return True
 
+    def _lock_for(self, key: str) -> asyncio.Lock:
+        if not self._lock_per_key:
+            return self._lock
+        held: Final = self._key_locks.get(key)
+        if held is not None:
+            return held
+        lock: Final = asyncio.Lock()
+        self._key_locks[key] = lock
+        return lock
+
     async def attempt(self, key: str) -> bool:
         if self._recent_misses.get_cache(key) is not None:
             return False
-        async with self._lock:
+        async with self._lock_for(key):
             if self._recent_misses.get_cache(key) is not None:
                 return False
             if self._is_loaded(key):
@@ -219,7 +236,12 @@ async def resync_model_deployments_by_ids(model_ids: tuple[str, ...]) -> None:
         None
         if litellm.secret_manager_client is None
         else await read_new_stored_references(
-            prisma_client, _credential_names(await _find_rows_by_ids(model_ids, writer_table))
+            prisma_client,
+            frozenset(
+                name
+                for name in _credential_names(await _find_rows_by_ids(model_ids, writer_table))
+                if CredentialAccessor.find_credential(name) is None
+            ),
         )
     )
     async with loading_with(read_first), proxy_server.DB_RECONCILE_LOCK:
@@ -476,7 +498,9 @@ def _vector_store_is_loaded(vector_store_name: str) -> bool:
     return _vector_store_from_registry(vector_store_name) is not None
 
 
-model_registry_read_through: Final = RegistryReadThrough(resync=_resync_model_deployments, is_loaded=_model_is_loaded)
+model_registry_read_through: Final = RegistryReadThrough(
+    resync=_resync_model_deployments, is_loaded=_model_is_loaded, lock_per_key=True
+)
 guardrail_registry_read_through: Final = RegistryReadThrough(resync=_resync_guardrails, is_loaded=_guardrail_is_loaded)
 agent_registry_read_through: Final = RegistryReadThrough(resync=_resync_agents, is_loaded=_agent_is_loaded)
 vector_store_index_table_reload: Final = ThrottledTableReload(reload=_reload_vector_store_indexes)

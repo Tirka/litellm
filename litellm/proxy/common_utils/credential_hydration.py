@@ -284,10 +284,30 @@ async def _until_reads_finish(reads: frozenset[Future[_Secret]]) -> None:
         pending = frozenset(read for read in pending if not read.done())
 
 
-async def read_new_references(credentials: Sequence[CredentialItem]) -> SecretsRead:
+def _never_resolved(credential: CredentialItem, loaded: CredentialItem | None) -> Iterator[tuple[str, str]]:
+    if loaded is None:
+        return iter(())
+    return (
+        (reference, credential.credential_name)
+        for key, reference in _references_in(credential).items()
+        if loaded.written_values.get(key) == reference and loaded.credential_values.get(key) == reference
+    )
+
+
+def _never_resolved_by_manager(
+    credentials: Sequence[CredentialItem], loaded_by_name: Mapping[str, CredentialItem]
+) -> Iterator[tuple[str, str]]:
+    for credential in credentials:
+        for reference, name in _never_resolved(credential, loaded_by_name.get(credential.credential_name)):
+            if _read_from_a_manager(reference):
+                yield reference, name
+
+
+async def read_new_references(credentials: Sequence[CredentialItem], *, running_too: bool = False) -> SecretsRead:
     """Reads the secret manager references the loaded credentials do not hold yet and waits for them as a load would,
-    by reference, with None for a read that has not finished. Called before the lock a load runs under, and handed to
-    the load through loading_with."""
+    by reference, with None for a read that has not finished. With `running_too`, it also waits for a read already
+    started of a reference a loaded credential holds that has never given a secret. Called before the lock a load
+    runs under, and handed to the load through loading_with."""
     loaded_by_name: Final = MappingProxyType(
         {credential.credential_name: credential for credential in litellm.credential_list}
     )
@@ -298,18 +318,27 @@ async def read_new_references(credentials: Sequence[CredentialItem]) -> SecretsR
             if _read_from_a_manager(reference)
         }
     )
+    never_resolved: Final = MappingProxyType(
+        dict(_never_resolved_by_manager(credentials, loaded_by_name)) if running_too else {}
+    )
     in_use: Final = frozenset(
         chain.from_iterable(_written_references(credential) for credential in litellm.credential_list)
     )
     with _PENDING_READS_LOCK:
+        to_read: Final = MappingProxyType(
+            {
+                **{reference: name for reference, name in never_resolved.items() if reference in _PENDING_READS},
+                **new_names,
+            }
+        )
         _PENDING_READS.update(
             {
                 reference: _REFERENCE_READERS.submit(_referenced_secret, name, reference)
-                for reference, name in new_names.items()
+                for reference, name in to_read.items()
                 if not _worth_reusing(_PENDING_READS.get(reference), reference in in_use)
             }
         )
-        reads: Final = MappingProxyType({reference: _PENDING_READS[reference] for reference in new_names})
+        reads: Final = MappingProxyType({reference: _PENDING_READS[reference] for reference in to_read})
     await _until_reads_finish(frozenset(reads.values()))
     return MappingProxyType({reference: read.result() if read.done() else None for reference, read in reads.items()})
 
@@ -317,8 +346,9 @@ async def read_new_references(credentials: Sequence[CredentialItem]) -> SecretsR
 async def read_new_stored_references(
     prisma_client: PrismaClient, credential_names: Collection[str] | None = None
 ) -> SecretsRead | None:
-    """read_new_references over the stored credentials, or only those named in `credential_names` when it is given;
-    None without a secret manager, with no name given, or when the stored credentials cannot be read."""
+    """read_new_references over the stored credentials, or, when `credential_names` is given, over only those, also
+    waiting for a running read of a reference they hold that has never given a secret; None without a secret manager,
+    with no name given, or when the stored credentials cannot be read."""
     if litellm.secret_manager_client is None or (credential_names is not None and not credential_names):
         return None
     try:
@@ -328,7 +358,7 @@ async def read_new_stored_references(
             for row in stored
             if credential_names is None or row.credential_name in credential_names
         )
-        return await read_new_references(credentials)
+        return await read_new_references(credentials, running_too=credential_names is not None)
     except Exception as e:  # noqa: BLE001  # the load that follows reads them itself
         verbose_proxy_logger.warning("Reading new credential references failed with %s", type(e).__name__)
         return None

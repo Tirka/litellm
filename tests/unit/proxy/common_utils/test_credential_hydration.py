@@ -801,3 +801,33 @@ async def test_a_reference_hosted_keys_leaves_out_is_read_ahead_when_the_client_
     )
 
     assert dict(read_first) == {"os.environ/HYDRATION_TEST_UNLISTED": "secret of os.environ/HYDRATION_TEST_UNLISTED"}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("finished", [True, False], ids=["finished", "running"])
+async def test_reading_named_credentials_takes_a_started_read_of_a_reference_that_never_gave_a_secret(
+    finished: bool, monkeypatch: pytest.MonkeyPatch
+):
+    monkeypatch.setattr(credential_hydration, "get_secret", lambda reference: None)
+    monkeypatch.setattr(litellm, "credential_list", [])
+    _secret_manager_holding(monkeypatch)
+    stored: Final = _openai_credential("loaded-unread", "os.environ/HYDRATION_TEST_NEVER_RESOLVED")
+    (unresolved,) = resolved_credentials((stored,))
+    monkeypatch.setattr(litellm, "credential_list", [unresolved])
+    started: Final[Future[str | None]] = _finished_read("secret read in the background") if finished else Future()
+    monkeypatch.setitem(credential_hydration._PENDING_READS, "os.environ/HYDRATION_TEST_NEVER_RESOLVED", started)
+    answer: Final = threading.Timer(0.05, lambda: started.done() or started.set_result("secret read in the background"))
+    answer.start()
+    prisma_client: Final = _stored_credentials(stored)
+
+    try:
+        named: Final = await read_new_stored_references(prisma_client, frozenset({"loaded-unread"}))
+        every: Final = await read_new_stored_references(prisma_client)
+    finally:
+        answer.cancel()
+
+    assert (unresolved.credential_values, dict(named), dict(every)) == (
+        {"api_key": "os.environ/HYDRATION_TEST_NEVER_RESOLVED"},
+        {"os.environ/HYDRATION_TEST_NEVER_RESOLVED": "secret read in the background"},
+        {},
+    )

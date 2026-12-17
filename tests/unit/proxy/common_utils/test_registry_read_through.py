@@ -1772,3 +1772,99 @@ async def test_a_read_through_reads_the_references_of_only_the_credentials_its_m
 
     assert await _resync_model_deployments("read-through-model") is True
     assert loads_found_read == [read_before_the_load]
+
+
+@pytest.mark.asyncio
+async def test_a_model_read_through_waiting_on_one_model_never_holds_up_another_model(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from litellm.proxy.common_utils import registry_read_through
+
+    read_through: Final = registry_read_through.model_registry_read_through
+    entered: Final = asyncio.Event()
+    release: Final = asyncio.Event()
+    resyncs: Final[list[str]] = []
+
+    async def resync(model_name: str) -> bool:
+        resyncs.append(model_name)
+        if model_name == "waits-on-a-secret":
+            entered.set()
+            await release.wait()
+        return True
+
+    monkeypatch.setattr(read_through, "_resync", resync)
+    monkeypatch.setattr(read_through, "_is_loaded", nothing_loaded)
+    monkeypatch.setattr(read_through, "_window_started_at", float("-inf"))
+    waiting: Final = asyncio.ensure_future(read_through.attempt("waits-on-a-secret"))
+    same_model: Final = asyncio.ensure_future(read_through.attempt("waits-on-a-secret"))
+    try:
+        await asyncio.wait_for(entered.wait(), timeout=10)
+        other: Final = await asyncio.wait_for(read_through.attempt("its-own-key"), timeout=10)
+        while_waiting: Final = tuple(resyncs)
+    finally:
+        release.set()
+    assert await waiting and await same_model
+
+    assert (other, while_waiting) == (True, ("waits-on-a-secret", "its-own-key"))
+
+
+@pytest.mark.asyncio
+async def test_a_redis_model_update_reads_ahead_only_the_named_credentials_this_worker_has_not_loaded(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from types import SimpleNamespace
+
+    import litellm
+    import litellm.proxy.proxy_server as proxy_server
+    from litellm.proxy.common_utils import credential_hydration
+    from litellm.proxy.common_utils.registry_read_through import resync_model_deployments_by_ids
+    from litellm.types.secret_managers.main import KeyManagementSettings
+    from litellm.types.utils import CredentialItem
+
+    read: Final[list[str]] = []
+    loads_found_read: Final[list[tuple[str, ...]]] = []
+
+    def get_secret(reference: str) -> str:
+        read.append(reference)
+        return f"secret of {reference}"
+
+    async def load_credentials(prisma_client: object) -> None:
+        loads_found_read.append(tuple(sorted(read)))
+
+    def credential(name: str, secret: str) -> CredentialItem:
+        return CredentialItem(
+            credential_name=name, credential_values={"api_key": f"os.environ/{secret}"}, credential_info={}
+        )
+
+    monkeypatch.setattr(credential_hydration, "get_secret", get_secret)
+    monkeypatch.setattr(litellm, "secret_manager_client", MagicMock())
+    monkeypatch.setattr(litellm, "_key_management_settings", KeyManagementSettings())
+    monkeypatch.setattr(litellm, "credential_list", [])
+    loaded: Final = credential_hydration.resolved_credentials((credential("loaded-cred", "REDIS_UPDATE_TEST_OLD"),))
+    monkeypatch.setattr(litellm, "credential_list", list(loaded))
+    read.clear()
+    prisma_client: Final = MagicMock()
+    prisma_client.db.litellm_proxymodeltable.find_many = AsyncMock(
+        return_value=[
+            SimpleNamespace(litellm_params={"model": "openai/gpt-4o", "litellm_credential_name": name})
+            for name in ("loaded-cred", "unloaded-cred")
+        ]
+    )
+    prisma_client.db.litellm_credentialstable.find_many = AsyncMock(
+        return_value=[
+            credential("loaded-cred", "REDIS_UPDATE_TEST_EDITED_ELSEWHERE"),
+            credential("unloaded-cred", "REDIS_UPDATE_TEST_UNLOADED"),
+        ]
+    )
+    router: Final = MagicMock()
+    router.registry.return_value.deployments.return_value = []
+    monkeypatch.setattr(proxy_server, "prisma_client", prisma_client)
+    monkeypatch.setattr(proxy_server, "store_model_in_db", True)
+    monkeypatch.setattr(proxy_server, "llm_router", router)
+    monkeypatch.setattr(proxy_server, "llm_model_list", None)
+    monkeypatch.setattr(proxy_server.proxy_config, "get_credentials", load_credentials)
+    monkeypatch.setattr(proxy_server.proxy_config, "_add_deployment", lambda db_models: 0)
+
+    await resync_model_deployments_by_ids(("m-loaded", "m-unloaded"))
+
+    assert loads_found_read == [("os.environ/REDIS_UPDATE_TEST_UNLOADED",)]
