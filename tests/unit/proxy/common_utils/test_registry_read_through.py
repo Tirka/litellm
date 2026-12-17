@@ -1997,9 +1997,16 @@ async def test_model_read_throughs_that_need_every_model_reloaded_reload_once(
 
 
 @pytest.mark.asyncio
-async def test_a_redis_model_update_loads_its_credential_again_when_that_credential_never_gave_a_secret(
-    monkeypatch: pytest.MonkeyPatch,
+@pytest.mark.parametrize(
+    ("finished_read", "loads_for_never_resolved"),
+    [("the secret read since", 1), (None, 0)],
+    ids=["a-read-gave-a-secret-since", "no-read-gave-a-secret"],
+)
+async def test_a_redis_model_update_loads_a_credential_that_never_gave_a_secret_only_once_a_read_gives_one(
+    finished_read: str | None, loads_for_never_resolved: int, monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    from concurrent.futures import Future
+
     from litellm.proxy.common_utils import credential_hydration
     from litellm.proxy.common_utils.registry_read_through import resync_model_deployments_by_ids
     from litellm.types.utils import CredentialItem
@@ -2028,6 +2035,9 @@ async def test_a_redis_model_update_loads_its_credential_again_when_that_credent
     )
     resolved.credential_values["api_key"] = "the secret it gave"
     monkeypatch.setattr(litellm, "credential_list", [never_resolved, resolved])
+    read: Final[Future[str | None]] = Future()
+    read.set_result(finished_read)
+    monkeypatch.setitem(credential_hydration._PENDING_READS, "os.environ/READ_THROUGH_TEST_SLOW", read)
     loads_by_credential: Final[dict[str, int]] = {}
     for name in ("resolved-cred", "slow-cred"):
         proxy_server.prisma_client.db.litellm_proxymodeltable.find_many = AsyncMock(
@@ -2036,4 +2046,4 @@ async def test_a_redis_model_update_loads_its_credential_again_when_that_credent
         await resync_model_deployments_by_ids((f"model-naming-{name}",))
         loads_by_credential[name] = len(loads)
 
-    assert loads_by_credential == {"resolved-cred": 0, "slow-cred": 1}
+    assert loads_by_credential == {"resolved-cred": 0, "slow-cred": loads_for_never_resolved}

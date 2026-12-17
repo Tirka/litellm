@@ -346,14 +346,14 @@ def _names_an_auto_router(stored_litellm_params: object) -> bool:
 
 def _names_a_credential_to_load_param(stored_litellm_params: object) -> bool:
     """Names a credential this worker has not loaded, or one holding a secret manager reference that has never given a
-    secret."""
-    from litellm.proxy.common_utils.credential_hydration import holds_an_unresolved_reference
+    secret, whose read has since finished with one."""
+    from litellm.proxy.common_utils.credential_hydration import has_an_unused_secret
 
     credential_name: Final = _decrypted_param(stored_litellm_params, "litellm_credential_name")
     if credential_name is None:
         return False
     loaded: Final = CredentialAccessor.find_credential(credential_name)
-    return loaded is None or holds_an_unresolved_reference(loaded)
+    return loaded is None or has_an_unused_secret(loaded)
 
 
 async def _resync_guardrails(guardrail_name: str) -> bool:

@@ -284,9 +284,18 @@ async def _until_reads_finish(reads: frozenset[Future[_Secret]]) -> None:
         pending = frozenset(read for read in pending if not read.done())
 
 
-def holds_an_unresolved_reference(loaded: CredentialItem) -> bool:
-    """A loaded credential holding a secret manager reference that has never given a secret."""
-    return any(_read_from_a_manager(reference) for reference in _references_in(loaded).values())
+def _gave_a_secret(read: Future[_Secret] | None) -> bool:
+    return read is not None and read.done() and read.result() is not None
+
+
+def has_an_unused_secret(loaded: CredentialItem) -> bool:
+    """A loaded credential holding a secret manager reference that has never given a secret, whose read has since
+    finished with one."""
+    unresolved: Final = tuple(
+        reference for reference in _references_in(loaded).values() if _read_from_a_manager(reference)
+    )
+    with _PENDING_READS_LOCK:
+        return any(_gave_a_secret(_PENDING_READS.get(reference)) for reference in unresolved)
 
 
 def _never_resolved(credential: CredentialItem, loaded: CredentialItem | None) -> Iterator[tuple[str, str]]:
