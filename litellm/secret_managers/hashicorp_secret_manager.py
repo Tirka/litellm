@@ -152,6 +152,10 @@ class HashicorpSecretManager(BaseSecretManager):
                 "  - HCP_VAULT_CLIENT_CERT and HCP_VAULT_CLIENT_KEY for TLS certificate auth"
             )
 
+    def _cached_approle_token(self) -> str | None:
+        cached: Final[object] = self.cache.get_cache(key="hcp_vault_approle_token")  # pyright: ignore[reportUnknownMemberType, reportUnknownVariableType]  # InMemoryCache.get_cache is untyped
+        return cached if isinstance(cached, str) and cached else None
+
     def _auth_via_approle(self) -> str:
         """
         Authenticate to Vault using AppRole auth method.
@@ -391,11 +395,11 @@ class HashicorpSecretManager(BaseSecretManager):
         """
         # Priority 1: AppRole auth
         if self.approle_role_id and self.approle_secret_id:
-            return {"X-Vault-Token": self._login.log_in(self._auth_via_approle)}
+            return {"X-Vault-Token": self._login.log_in(self._auth_via_approle, self._cached_approle_token)}
 
         # Priority 2: TLS cert auth
         if self.tls_cert_path and self.tls_key_path:
-            return {"X-Vault-Token": self._login.log_in(self._auth_via_tls_cert)}
+            return {"X-Vault-Token": self._auth_via_tls_cert()}
 
         # Priority 3: Direct token
         return {"X-Vault-Token": self.vault_token}

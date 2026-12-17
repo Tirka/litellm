@@ -24,6 +24,7 @@ from typing import TYPE_CHECKING, Final, Literal, TypeAlias
 
 from pydantic import TypeAdapter, ValidationError
 
+import litellm
 from litellm._logging import verbose_proxy_logger
 from litellm.caching.in_memory_cache import InMemoryCache
 from litellm.litellm_core_utils.credential_accessor import CredentialAccessor
@@ -195,7 +196,8 @@ async def _resync_model_deployments(model_name: str) -> bool:
     rows: Final = await _find_rows_by_name_or_id(model_name, ModelRepository(prisma_client).table)
     if not rows:
         return False
-    async with loading_with(await read_new_stored_references(prisma_client)), proxy_server.DB_RECONCILE_LOCK:
+    read_first: Final = await read_new_stored_references(prisma_client, _credential_names(rows))
+    async with loading_with(read_first), proxy_server.DB_RECONCILE_LOCK:
         outcome: Final = await _install_model_rows(rows, _always)
     if outcome in ("no_router", "auto_router"):
         await _reload_every_model()
@@ -213,7 +215,14 @@ async def resync_model_deployments_by_ids(model_ids: tuple[str, ...]) -> None:
     prisma_client: Final = proxy_server.prisma_client
     assert prisma_client is not None
     writer_table: Final = ModelRepository(WriterPinnedClient(prisma_client.db)).table
-    async with loading_with(await read_new_stored_references(prisma_client)), proxy_server.DB_RECONCILE_LOCK:
+    read_first: Final = (
+        None
+        if litellm.secret_manager_client is None
+        else await read_new_stored_references(
+            prisma_client, _credential_names(await _find_rows_by_ids(model_ids, writer_table))
+        )
+    )
+    async with loading_with(read_first), proxy_server.DB_RECONCILE_LOCK:
         rows: Final = await _find_rows_by_ids(model_ids, writer_table)
         _ = await _install_model_rows(_without_auto_routers(rows), _names_an_unloaded_credential)
 
@@ -272,6 +281,12 @@ def _holds_an_auto_router(rows: "_ModelRows") -> bool:
 
 def _without_auto_routers(rows: "_ModelRows") -> "_ModelRows":
     return list(row for row in rows if not _names_an_auto_router(row.litellm_params))
+
+
+def _credential_names(rows: "_ModelRows") -> frozenset[str]:
+    return frozenset(
+        name for row in rows if (name := _decrypted_param(row.litellm_params, "litellm_credential_name")) is not None
+    )
 
 
 def _names_an_unloaded_credential(rows: "_ModelRows") -> bool:

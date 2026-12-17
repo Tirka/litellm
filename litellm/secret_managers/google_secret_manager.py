@@ -96,20 +96,24 @@ class GoogleSecretManager(GCSBucketBase, BaseSecretManager):
     def forget_cached_secret(self, secret_name: str) -> None:
         self._invalidate_secret_cache(secret_name)
 
-    def get_secret_from_google_secret_manager(self, secret_name: str, timeout: float | None = None) -> str | None:
+    def get_secret_from_google_secret_manager(
+        self, secret_name: str, timeout: float | httpx.Timeout | None = None, reread_a_miss: bool = False
+    ) -> str | None:
         """
         Retrieve a secret from Google Secret Manager or cache.
 
         Args:
             secret_name (str): The name of the secret.
-            timeout (float | None): Seconds to wait for Google Secret Manager, or None for the client's default.
+            timeout (float | httpx.Timeout | None): How long to wait for Google Secret Manager, or None for the
+                client's default.
+            reread_a_miss (bool): Ask Google again when the cache holds a "no secret" answer for the name.
 
         Returns:
             str: The secret value if successful, None otherwise.
         """
         epoch: Final = self._secret_read_epoch(secret_name)
         cached, cached_secret = self._read_cached_secret(secret_name)
-        if cached:
+        if cached and (cached_secret is not None or not reread_a_miss):
             return secret_in_cached_text(cached_secret)
 
         _secret_name: Final = f"projects/{self.PROJECT_ID}/secrets/{secret_name}/versions/latest"

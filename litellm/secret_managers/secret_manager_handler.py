@@ -14,9 +14,11 @@ from contextlib import AbstractContextManager, contextmanager
 from contextvars import ContextVar
 from typing import Final, Protocol
 
+import httpx
+
 import litellm
 from litellm._logging import print_verbose
-from litellm.constants import CREDENTIAL_REFERENCE_LOAD_SECONDS
+from litellm.constants import CREDENTIAL_REFERENCE_LOAD_SECONDS, HTTP_HANDLER_CONNECT_TIMEOUT_SECONDS
 from litellm.litellm_core_utils.core_helpers import require_attributes
 from litellm.types.secret_managers.main import KeyManagementSettings, KeyManagementSystem
 
@@ -71,11 +73,13 @@ class _AwsKmsClient(Protocol):
 
 
 class _GoogleSecretManagerClient(Protocol):
-    def get_secret_from_google_secret_manager(self, secret_name: str, timeout: float | None = None) -> str | None: ...
+    def get_secret_from_google_secret_manager(
+        self, secret_name: str, timeout: float | httpx.Timeout | None = None, reread_a_miss: bool = False
+    ) -> str | None: ...
 
 
 class _SyncSecretReader(Protocol):
-    def sync_read_secret(self, secret_name: str, timeout: float | None = None) -> str | None: ...
+    def sync_read_secret(self, secret_name: str, timeout: float | httpx.Timeout | None = None) -> str | None: ...
 
 
 class _AsyncOptionalParamsSecretReader(Protocol):
@@ -129,8 +133,13 @@ def reading_in_background() -> Generator[None]:
         _READING_IN_BACKGROUND.reset(token)
 
 
-def _background_read_timeout() -> Mapping[str, float]:
-    return {"timeout": CREDENTIAL_REFERENCE_LOAD_SECONDS} if _READING_IN_BACKGROUND.get() else {}
+_BACKGROUND_READ_TIMEOUT: Final = httpx.Timeout(
+    CREDENTIAL_REFERENCE_LOAD_SECONDS, connect=HTTP_HANDLER_CONNECT_TIMEOUT_SECONDS
+)
+
+
+def _background_read_timeout() -> Mapping[str, httpx.Timeout]:
+    return {"timeout": _BACKGROUND_READ_TIMEOUT} if _READING_IN_BACKGROUND.get() else {}
 
 
 def _read_unless_cached(
@@ -246,8 +255,12 @@ def get_secret_from_manager(
                 GoogleSecretManager,
                 secret_name,
                 (_GOOGLE_SECRET_MANAGER_LOCK, _BACKGROUND_GOOGLE_SECRET_MANAGER_LOCK),
-                lambda: google_secret_manager_client.get_secret_from_google_secret_manager(
-                    secret_name, **_background_read_timeout()
+                lambda: (
+                    google_secret_manager_client.get_secret_from_google_secret_manager(
+                        secret_name, timeout=_BACKGROUND_READ_TIMEOUT, reread_a_miss=True
+                    )
+                    if _READING_IN_BACKGROUND.get()
+                    else google_secret_manager_client.get_secret_from_google_secret_manager(secret_name)
                 ),
             )
             print_verbose(f"secret from google secret manager: [set={secret is not None}]")

@@ -16,6 +16,7 @@ from pydantic import BaseModel, ConfigDict
 
 import litellm
 import litellm.proxy.proxy_server
+from litellm.constants import CREDENTIAL_REFERENCE_LOAD_SECONDS, HTTP_HANDLER_CONNECT_TIMEOUT_SECONDS
 from litellm.secret_managers import cyberark_secret_manager, hashicorp_secret_manager, secret_manager_handler
 from litellm.secret_managers.cyberark_secret_manager import CyberArkSecretManager
 from litellm.secret_managers.google_secret_manager import GoogleSecretManager
@@ -291,7 +292,7 @@ class _SecretManagerWire:
     logging_in: threading.Event
     release_login: threading.Event
     logins: list[str]
-    read_timeouts: list[float | None]
+    read_timeouts: list[float | httpx.Timeout | None]
 
     def post(self, url: str, **_: object) -> httpx.Response:
         self.logins.append(url)
@@ -302,7 +303,9 @@ class _SecretManagerWire:
         auth: Final = {"auth": {"client_token": f"vault-token-{len(self.logins)}", "lease_duration": 3600}}
         return httpx.Response(200, json=auth, request=httpx.Request("POST", url))
 
-    def get(self, url: str, headers: object = None, timeout: float | None = None, **_: object) -> httpx.Response:
+    def get(
+        self, url: str, headers: object = None, timeout: float | httpx.Timeout | None = None, **_: object
+    ) -> httpx.Response:
         self.read_timeouts.append(timeout)
         return self.body(url)
 
@@ -391,7 +394,7 @@ def _google_reading(monkeypatch: pytest.MonkeyPatch, wire: _SecretManagerWire) -
     ],
     ids=["vault", "cyberark", "google"],
 )
-def test_a_background_read_gives_up_at_the_load_cap_and_a_read_outside_it_keeps_the_client_default(
+def test_a_background_read_gives_up_at_the_load_cap_keeping_the_connect_limit_and_a_read_outside_it_keeps_the_client_default(
     reading: Callable[[pytest.MonkeyPatch, _SecretManagerWire], object],
     key_manager: KeyManagementSystem,
     body: Callable[[str], httpx.Response],
@@ -409,7 +412,7 @@ def test_a_background_read_gives_up_at_the_load_cap_and_a_read_outside_it_keeps_
     assert (background, outside, wire.read_timeouts) == (
         value,
         value,
-        [secret_manager_handler.CREDENTIAL_REFERENCE_LOAD_SECONDS, None],
+        [httpx.Timeout(CREDENTIAL_REFERENCE_LOAD_SECONDS, connect=HTTP_HANDLER_CONNECT_TIMEOUT_SECONDS), None],
     )
 
 
@@ -441,3 +444,42 @@ def test_a_cached_json_string_secret_reads_as_its_value_as_on_main(
         getattr(client, read)("HANDLER_TEST_CACHED_STRING"),
         getattr(client, "cached_secret")("HANDLER_TEST_CACHED_STRING"),
     ) == ("sk-cached", "sk-cached")
+
+
+def test_a_credential_read_asks_google_again_after_a_remembered_miss_and_other_reads_keep_the_miss(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(litellm.proxy.proxy_server, "premium_user", True)
+    monkeypatch.setattr(litellm, "secret_manager_client", None)
+    monkeypatch.setattr(litellm, "_key_management_system", None)
+    wire: Final = _wire(_google_body)
+    client: Final = _google_reading(monkeypatch, wire)
+    client.cache.set_cache("HANDLER_TEST_MISSED", None)
+    with pytest.raises(ValueError, match="No secret found in Google Secret Manager"):
+        get_secret_from_manager(client, KeyManagementSystem.GOOGLE_SECRET_MANAGER.value, "HANDLER_TEST_MISSED")
+    asked_before: Final = len(wire.read_timeouts)
+    with secret_manager_handler.reading_in_background():
+        background: Final = get_secret_from_manager(
+            client, KeyManagementSystem.GOOGLE_SECRET_MANAGER.value, "HANDLER_TEST_MISSED"
+        )
+    assert (asked_before, background, len(wire.read_timeouts)) == (0, "google-value", 1)
+
+
+def test_a_vault_read_with_a_cached_token_never_waits_for_a_login_that_hangs(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(litellm.proxy.proxy_server, "premium_user", True)
+    wire: Final = _wire(_vault_body)
+    monkeypatch.setenv("HCP_VAULT_APPROLE_ROLE_ID", "handler-test-role")
+    monkeypatch.setenv("HCP_VAULT_APPROLE_SECRET_ID", "handler-test-secret")
+    monkeypatch.setattr(hashicorp_secret_manager, "get_httpx_client", lambda *_, **__: wire)
+    client: Final = HashicorpSecretManager()
+    threads: Final = ThreadPoolExecutor(max_workers=2)
+    logging_in: Final = threads.submit(client._get_request_headers)
+    try:
+        assert wire.logging_in.wait(timeout=5)
+        client.cache.set_cache(key="hcp_vault_approle_token", value="cached-vault-token")
+        headers: Final = threads.submit(client._get_request_headers).result(timeout=2)
+        still_logging_in: Final = not logging_in.done()
+    finally:
+        wire.release_login.set()
+        threads.shutdown()
+    assert (headers, still_logging_in) == ({"X-Vault-Token": "cached-vault-token"}, True)

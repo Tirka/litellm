@@ -8,7 +8,7 @@ in-memory list has not yet picked up a credential another pod just wrote or upda
 import asyncio
 import threading
 import time
-from collections.abc import AsyncGenerator, Iterator, Mapping, Sequence
+from collections.abc import AsyncGenerator, Collection, Iterator, Mapping, Sequence
 from concurrent.futures import FIRST_COMPLETED, Future, ThreadPoolExecutor, wait
 from contextlib import asynccontextmanager
 from contextvars import ContextVar
@@ -142,7 +142,7 @@ def _resolvable_reference(key: str, value: object) -> str | None:
     """An ``os.environ/oidc/`` value is left as written: the ``oidc/`` form already resolves at call time, where the
     rules on who may attach such a credential apply."""
     reference: Final = environment_reference(key, value)
-    if reference is None or reference.removeprefix("os.environ/").startswith(OIDC_SECRET_REFERENCE_PREFIX):
+    if reference is None or reference.replace("os.environ/", "").startswith(OIDC_SECRET_REFERENCE_PREFIX):
         return None
     return reference
 
@@ -284,15 +284,19 @@ def read_new_references(credentials: Sequence[CredentialItem]) -> SecretsRead:
     return MappingProxyType({reference: read.result() if read.done() else None for reference, read in reads.items()})
 
 
-async def read_new_stored_references(prisma_client: PrismaClient) -> SecretsRead | None:
-    """read_new_references over the stored credentials, or None without a secret manager or when the stored
-    credentials cannot be read."""
-    if litellm.secret_manager_client is None:
+async def read_new_stored_references(
+    prisma_client: PrismaClient, credential_names: Collection[str] | None = None
+) -> SecretsRead | None:
+    """read_new_references over the stored credentials, or only those named in `credential_names` when it is given;
+    None without a secret manager, with no name given, or when the stored credentials cannot be read."""
+    if litellm.secret_manager_client is None or (credential_names is not None and not credential_names):
         return None
     try:
         stored: Final = await CredentialsRepository(WriterPinnedClient(prisma_client.db)).find_all()
         credentials: Final = tuple(
-            decrypted_credential(CredentialItem.model_validate(row.model_dump())) for row in stored
+            decrypted_credential(CredentialItem.model_validate(row.model_dump()))
+            for row in stored
+            if credential_names is None or row.credential_name in credential_names
         )
         return await asyncio.to_thread(read_new_references, credentials)
     except Exception as e:  # noqa: BLE001  # the load that follows reads them itself
@@ -374,10 +378,20 @@ def _names_by_reference(credential: CredentialItem) -> Iterator[tuple[str, str]]
     return ((reference, credential.credential_name) for reference in _references_in(credential).values())
 
 
+def _holds_an_unread_new_reference(
+    credential: CredentialItem, loaded: CredentialItem, secrets: SecretsRead, read_first: SecretsRead
+) -> bool:
+    return any(
+        reference not in read_first and secrets.get(reference) is None and secret_manager_would_be_consulted(reference)
+        for reference in _new_references(credential, loaded)
+    )
+
+
 def resolved_credentials(credentials: Sequence[CredentialItem]) -> tuple[CredentialItem, ...]:
     """The credentials as requests use them. A reference keeps the secret it last gave until a newer read finishes,
     and one that never gave a secret stays as written, so the provider rejects it. Inside loading_with, the load takes
-    the reads made before it and waits for none."""
+    the reads made before it and waits for none, and a loaded credential whose stored version holds a new secret
+    manager reference that no read covers stays as loaded."""
     loaded_by_name: Final = MappingProxyType(
         {credential.credential_name: credential for credential in litellm.credential_list}
     )
@@ -397,7 +411,14 @@ def resolved_credentials(credentials: Sequence[CredentialItem]) -> tuple[Credent
             frozenset(chain.from_iterable(_written_references(credential) for credential in litellm.credential_list)),
         ),
     )
-    return tuple(_resolved(credential, loaded, secrets) for credential, loaded in with_loaded)
+    return tuple(
+        loaded
+        if loaded is not None
+        and read_first is not None
+        and _holds_an_unread_new_reference(credential, loaded, secrets, read_first)
+        else _resolved(credential, loaded, secrets)
+        for credential, loaded in with_loaded
+    )
 
 
 async def hydrate_named_credential_authoritative(

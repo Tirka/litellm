@@ -1139,7 +1139,9 @@ async def test_vector_store_index_lookup_keeps_indexes_already_in_the_registry(
         litellm,
         "vector_store_index_registry",
         VectorStoreIndexRegistry(
-            vector_store_indexes=[LiteLLM_ManagedVectorStoreIndex.model_validate(dict(FakeVectorStoreIndexRow("loaded")))]
+            vector_store_indexes=[
+                LiteLLM_ManagedVectorStoreIndex.model_validate(dict(FakeVectorStoreIndexRow("loaded")))
+            ]
         ),
     )
     _serve_index_table(monkeypatch, AsyncMock(return_value=[FakeVectorStoreIndexRow("index-made-later")]))
@@ -1245,7 +1247,9 @@ async def test_vector_store_index_lookup_answers_a_loaded_index_without_reading_
         litellm,
         "vector_store_index_registry",
         VectorStoreIndexRegistry(
-            vector_store_indexes=[LiteLLM_ManagedVectorStoreIndex.model_validate(dict(FakeVectorStoreIndexRow("loaded")))]
+            vector_store_indexes=[
+                LiteLLM_ManagedVectorStoreIndex.model_validate(dict(FakeVectorStoreIndexRow("loaded")))
+            ]
         ),
     )
     _serve_index_table(monkeypatch, AsyncMock(side_effect=AssertionError("db read for an index already in memory")))
@@ -1366,7 +1370,9 @@ async def test_vector_store_read_through_loads_a_store_renamed_on_another_instan
         litellm,
         "vector_store_registry",
         VectorStoreRegistry(
-            vector_stores=[{"vector_store_id": "store-1", "custom_llm_provider": "azure_ai", "vector_store_name": "old"}]
+            vector_stores=[
+                {"vector_store_id": "store-1", "custom_llm_provider": "azure_ai", "vector_store_name": "old"}
+            ]
         ),
     )
     find_many: Final = AsyncMock(return_value=[FakeVectorStoreRow("new", "azure_ai", {}, "store-1")])
@@ -1522,7 +1528,9 @@ async def test_vector_store_index_lookup_respects_db_loading_settings(
     monkeypatch.setattr(
         proxy_server,
         "prisma_client",
-        _index_prisma_client(AsyncMock(side_effect=AssertionError("db hit for an object type this replica does not load"))),
+        _index_prisma_client(
+            AsyncMock(side_effect=AssertionError("db hit for an object type this replica does not load"))
+        ),
     )
     monkeypatch.setattr(proxy_server, "store_model_in_db", store_model_in_db)
     monkeypatch.setattr(proxy_server, "general_settings", general_settings)
@@ -1649,7 +1657,9 @@ async def test_resync_model_deployments_by_ids_reloads_credentials_only_for_one_
     model_params: Final = {"model": "openai/gpt-backup"}
     row: Final = _stored_model_row(
         "backup-id",
-        model_params if stored_credential_name is None else model_params | {"litellm_credential_name": stored_credential_name},
+        model_params
+        if stored_credential_name is None
+        else model_params | {"litellm_credential_name": stored_credential_name},
     )
     stored_credential: Final = CredentialItem(
         credential_name="shared-openai",
@@ -1699,3 +1709,45 @@ async def test_resync_model_deployments_by_ids_installs_the_ordinary_rows_queued
     assert table.reads == 1
     assert db.other_tables_read == []
     assert not proxy_server.DB_RECONCILE_LOCK.locked()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("litellm_params", "credentials_read"),
+    [
+        ({"model": "openai/gpt-4o", "litellm_credential_name": "openai-cred"}, frozenset({"openai-cred"})),
+        ({"model": "openai/gpt-4o", "api_key": "sk-its-own"}, frozenset()),
+    ],
+    ids=["model-naming-a-credential", "model-with-its-own-key"],
+)
+async def test_a_read_through_reads_the_references_of_only_the_credentials_its_models_name(
+    litellm_params: dict[str, str], credentials_read: frozenset[str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from types import SimpleNamespace
+    from unittest.mock import AsyncMock, MagicMock
+
+    import litellm.proxy.proxy_server as proxy_server
+    from litellm.proxy.common_utils import credential_hydration
+    from litellm.proxy.common_utils.registry_read_through import _resync_model_deployments
+
+    asked: Final[list[frozenset[str]]] = []
+
+    async def read_new_stored_references(prisma_client: object, credential_names: frozenset[str]) -> None:
+        asked.append(credential_names)
+
+    prisma_client: Final = MagicMock()
+    prisma_client.db.litellm_proxymodeltable.find_many = AsyncMock(
+        return_value=[SimpleNamespace(litellm_params=litellm_params)]
+    )
+    router: Final = MagicMock()
+    router.registry.return_value.deployments.return_value = []
+    monkeypatch.setattr(credential_hydration, "read_new_stored_references", read_new_stored_references)
+    monkeypatch.setattr(proxy_server, "prisma_client", prisma_client)
+    monkeypatch.setattr(proxy_server, "store_model_in_db", True)
+    monkeypatch.setattr(proxy_server, "llm_router", router)
+    monkeypatch.setattr(proxy_server, "llm_model_list", None)
+    monkeypatch.setattr(proxy_server.proxy_config, "get_credentials", AsyncMock())
+    monkeypatch.setattr(proxy_server.proxy_config, "_add_deployment", lambda db_models: 0)
+
+    assert await _resync_model_deployments("read-through-model") is True
+    assert asked == [credentials_read]

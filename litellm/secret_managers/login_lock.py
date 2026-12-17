@@ -19,9 +19,13 @@ class OneLoginAtATime:
         self._lock: Final = threading.Lock()
         self._wait_seconds: Final = wait_seconds
 
-    def log_in(self, login: Callable[[], _Token]) -> _Token:
-        """Runs `login` once the login already running finishes, or after `wait_seconds` when that login hangs. On an
-        event loop it never waits, and runs `login` at once when another login is running."""
+    def log_in(self, login: Callable[[], _Token], cached_token: Callable[[], _Token | None]) -> _Token:
+        """The token `cached_token` gives, or else runs `login` once the login already running finishes, or after
+        `wait_seconds` when that login hangs. On an event loop it never waits, and runs `login` at once when another
+        login is running."""
+        token: Final = cached_token()
+        if token is not None:
+            return token
         acquired: Final = (
             self._lock.acquire(blocking=False)
             if _on_an_event_loop()

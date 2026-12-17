@@ -74,6 +74,10 @@ class CyberArkSecretManager(BaseSecretManager):
                 "CyberArk SSL verification is disabled. This is insecure and should only be used for testing with self-signed certificates."
             )
 
+    def _cached_auth_token(self) -> str | None:
+        cached: Final[object] = self.cache.get_cache("cyberark_auth_token")  # pyright: ignore[reportUnknownMemberType, reportUnknownVariableType]  # InMemoryCache.get_cache is untyped
+        return cached if isinstance(cached, str) else None
+
     def _authenticate(self) -> str:
         """
         Authenticate with CyberArk Conjur and get a session token.
@@ -126,7 +130,7 @@ class CyberArkSecretManager(BaseSecretManager):
         Returns:
             dict: Headers with authentication token
         """
-        token: Final = self._login.log_in(self._authenticate)
+        token: Final = self._login.log_in(self._authenticate, self._cached_auth_token)
         return {"Authorization": f'Token token="{token}"'}
 
     async def _ensure_variable_exists(self, secret_name: str, async_client: AsyncHTTPHandler) -> None:

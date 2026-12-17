@@ -16,6 +16,7 @@ from litellm.proxy.common_utils.credential_hydration import (
     loading_with,
     named_credential_wif_fields,
     read_new_references,
+    read_new_stored_references,
     resolved_credentials,
 )
 from litellm.constants import CREDENTIAL_REFERENCE_READERS
@@ -627,3 +628,95 @@ def test_a_saved_credential_takes_a_finished_read_of_a_reference_another_loaded_
     )
 
     assert dict(read_new_references((saved,))) == {"os.environ/HYDRATION_TEST_SHARED": "read since the last load"}
+
+
+def _openai_credential(credential_name: str, api_key: str) -> CredentialItem:
+    return CredentialItem(credential_name=credential_name, credential_values={"api_key": api_key}, credential_info={})
+
+
+@pytest.mark.asyncio
+async def test_a_load_keeps_a_loaded_credential_whose_new_secret_manager_reference_no_read_covers(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    monkeypatch.setattr(credential_hydration, "get_secret", lambda reference: f"secret of {reference}")
+    monkeypatch.setattr(litellm, "credential_list", [])
+    _secret_manager_holding(monkeypatch)
+    loaded: Final = resolved_credentials(
+        (
+            _openai_credential("edited-elsewhere", "os.environ/HYDRATION_TEST_KEEP_OLD"),
+            _openai_credential("edited-here", "os.environ/HYDRATION_TEST_KEEP_OLD"),
+        )
+    )
+    monkeypatch.setattr(litellm, "credential_list", list(loaded))
+
+    async with loading_with({"os.environ/HYDRATION_TEST_EDITED_HERE": None}):
+        reloaded: Final = resolved_credentials(
+            (
+                _openai_credential("edited-elsewhere", "os.environ/HYDRATION_TEST_EDITED_ELSEWHERE"),
+                _openai_credential("edited-here", "os.environ/HYDRATION_TEST_EDITED_HERE"),
+            )
+        )
+
+    assert tuple((each.credential_values, each.written_values) for each in reloaded) == (
+        (
+            {"api_key": "secret of os.environ/HYDRATION_TEST_KEEP_OLD"},
+            {"api_key": "os.environ/HYDRATION_TEST_KEEP_OLD"},
+        ),
+        (
+            {"api_key": "os.environ/HYDRATION_TEST_EDITED_HERE"},
+            {"api_key": "os.environ/HYDRATION_TEST_EDITED_HERE"},
+        ),
+    )
+
+
+def test_a_reference_that_names_an_oidc_value_through_a_second_prefix_stays_as_written(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    asked: Final[list[str]] = []
+
+    def read(reference: str) -> str:
+        asked.append(reference)
+        return "an oidc token"
+
+    monkeypatch.setattr(credential_hydration, "get_secret", read)
+    monkeypatch.setattr(litellm, "credential_list", [])
+    _secret_manager_holding(monkeypatch)
+    credential: Final = _openai_credential("nested-oidc", "os.environ/os.environ/oidc/google/https://example.com")
+
+    assert (resolved_credentials((credential,))[0].credential_values, asked) == (
+        {"api_key": "os.environ/os.environ/oidc/google/https://example.com"},
+        [],
+    )
+
+
+def _stored_credentials(*credentials: CredentialItem) -> MagicMock:
+    prisma_client: Final = MagicMock()
+    prisma_client.db.litellm_credentialstable.find_many = AsyncMock(return_value=list(credentials))
+    return prisma_client
+
+
+@pytest.mark.asyncio
+async def test_reading_stored_references_reads_only_the_credentials_named(monkeypatch: pytest.MonkeyPatch):
+    asked: Final[list[str]] = []
+
+    def read(reference: str) -> str:
+        asked.append(reference)
+        return f"secret of {reference}"
+
+    monkeypatch.setattr(credential_hydration, "get_secret", read)
+    monkeypatch.setattr(litellm, "credential_list", [])
+    _secret_manager_holding(monkeypatch)
+    prisma_client: Final = _stored_credentials(
+        _openai_credential("named", "os.environ/HYDRATION_TEST_NAMED"),
+        _openai_credential("not-named", "os.environ/HYDRATION_TEST_NOT_NAMED"),
+    )
+
+    read_first: Final = await read_new_stored_references(prisma_client, frozenset({"named"}))
+    nothing_named: Final = await read_new_stored_references(prisma_client, frozenset())
+
+    assert (read_first, nothing_named, asked, prisma_client.db.litellm_credentialstable.find_many.await_count) == (
+        {"os.environ/HYDRATION_TEST_NAMED": "secret of os.environ/HYDRATION_TEST_NAMED"},
+        None,
+        ["os.environ/HYDRATION_TEST_NAMED"],
+        1,
+    )
