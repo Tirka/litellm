@@ -1,7 +1,7 @@
 import asyncio
 import threading
 from collections.abc import Callable
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import Future, ThreadPoolExecutor
 from itertools import chain, repeat
 from typing import Final
 from unittest.mock import AsyncMock, MagicMock, patch
@@ -568,3 +568,62 @@ def test_a_load_waiting_on_the_secret_manager_never_holds_up_another_load(monkey
         {"api_key": "secret of os.environ/HYDRATION_TEST_WAITED_QUICK"},
         {"api_key": "secret of os.environ/HYDRATION_TEST_WAITED_HUNG"},
     )
+
+
+def _finished_read(secret: str | None) -> Future[str | None]:
+    read: Final[Future[str | None]] = Future()
+    read.set_result(secret)
+    return read
+
+
+@pytest.mark.parametrize(
+    ("loaded", "left_over"),
+    [
+        (
+            [_bedrock_credential(aws_access_key_id="os.environ/HYDRATION_TEST_LEFT_OVER")],
+            None,
+        ),
+        ([], "secret of the deleted credential"),
+    ],
+    ids=["a-failed-read-of-a-reference-in-use", "a-read-for-a-deleted-credential"],
+)
+def test_a_saved_credential_reads_again_rather_than_take_a_failed_or_left_over_read(
+    loaded: list[CredentialItem], left_over: str | None, monkeypatch: pytest.MonkeyPatch
+):
+    monkeypatch.setattr(credential_hydration, "get_secret", lambda reference: f"secret of {reference}")
+    monkeypatch.setattr(litellm, "credential_list", loaded)
+    monkeypatch.setitem(
+        credential_hydration._PENDING_READS, "os.environ/HYDRATION_TEST_LEFT_OVER", _finished_read(left_over)
+    )
+    _secret_manager_holding(monkeypatch)
+    saved: Final = CredentialItem(
+        credential_name="saved-after",
+        credential_values={"api_key": "os.environ/HYDRATION_TEST_LEFT_OVER"},
+        credential_info={},
+    )
+
+    assert dict(read_new_references((saved,))) == {
+        "os.environ/HYDRATION_TEST_LEFT_OVER": "secret of os.environ/HYDRATION_TEST_LEFT_OVER"
+    }
+
+
+def test_a_saved_credential_takes_a_finished_read_of_a_reference_another_loaded_credential_uses(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    monkeypatch.setattr(credential_hydration, "get_secret", lambda reference: "a second read")
+    monkeypatch.setattr(
+        litellm, "credential_list", [_bedrock_credential(aws_access_key_id="os.environ/HYDRATION_TEST_SHARED")]
+    )
+    monkeypatch.setitem(
+        credential_hydration._PENDING_READS,
+        "os.environ/HYDRATION_TEST_SHARED",
+        _finished_read("read since the last load"),
+    )
+    _secret_manager_holding(monkeypatch)
+    saved: Final = CredentialItem(
+        credential_name="saved-after",
+        credential_values={"api_key": "os.environ/HYDRATION_TEST_SHARED"},
+        credential_info={},
+    )
+
+    assert dict(read_new_references((saved,))) == {"os.environ/HYDRATION_TEST_SHARED": "read since the last load"}

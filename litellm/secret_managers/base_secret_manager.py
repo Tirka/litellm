@@ -1,3 +1,4 @@
+import json
 import re
 from abc import ABC, abstractmethod
 from collections.abc import Mapping
@@ -20,6 +21,18 @@ def raise_if_unsafe_secret_name(secret_name: str) -> None:
     """
     if _UNSAFE_SECRET_NAME_PATTERN.search(secret_name):
         raise ValueError(f"Invalid secret_name {secret_name!r}")
+
+
+def secret_in_cached_text(cached: str | None) -> str | None:
+    """The secret a cached read gives for the text a secret manager client cached: the value of a JSON string, or
+    else the text as stored."""
+    if cached is None:
+        return None
+    try:
+        decoded: Final[object] = json.loads(cached)
+    except (ValueError, RecursionError):
+        return cached
+    return decoded if isinstance(decoded, str) else cached
 
 
 class BaseSecretManager(ABC):

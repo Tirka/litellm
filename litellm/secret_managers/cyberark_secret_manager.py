@@ -22,7 +22,7 @@ from litellm.secret_managers.cache_write_guard import CacheWriteGuard
 from litellm.secret_managers.login_lock import OneLoginAtATime
 from litellm.types.secret_managers.main import KeyManagementSystem
 
-from .base_secret_manager import BaseSecretManager, raise_if_unsafe_secret_name
+from .base_secret_manager import BaseSecretManager, raise_if_unsafe_secret_name, secret_in_cached_text
 from .main import str_to_bool
 
 CYBERARK_POLICY_LOAD_ATTEMPTS: Final = 5
@@ -238,7 +238,7 @@ class CyberArkSecretManager(BaseSecretManager):
         if self.cache.evict_element_if_expired(secret_name):
             return None
         cached: Final[object] = self.cache.cache_dict.get(secret_name)  # pyright: ignore[reportUnknownMemberType, reportUnknownVariableType]  # cache_dict is untyped legacy state
-        return cached if isinstance(cached, str) else None
+        return secret_in_cached_text(cached if isinstance(cached, str) else None)
 
     def forget_cached_secret(self, secret_name: str) -> None:
         self._cache_guard.forget(self.cache, secret_name)
@@ -270,8 +270,11 @@ class CyberArkSecretManager(BaseSecretManager):
 
         try:
             url: Final = self.get_url(secret_name)
-            response: Final = sync_client.client.get(
-                url, headers=self._get_request_headers(), **({} if timeout is None else {"timeout": timeout})
+            headers: Final = self._get_request_headers()
+            response: Final = (
+                sync_client.client.get(url, headers=headers)
+                if timeout is None
+                else sync_client.client.get(url, headers=headers, timeout=timeout)
             )
             response.raise_for_status()
 

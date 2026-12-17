@@ -89,8 +89,7 @@ class FakeAzureKeyVaultClient:
 
 
 FIXTURE_PATH: Path = (
-    Path(__file__).parents[3]
-    / "litellm/rust/crates/secrets-azure/tests/fixtures/key_vault_parity.json"
+    Path(__file__).parents[3] / "litellm/rust/crates/secrets-azure/tests/fixtures/key_vault_parity.json"
 )
 
 
@@ -104,9 +103,7 @@ def test_azure_key_vault_matches_rust_parity_fixture() -> None:
             value=secret,
         )
         if case.expected.missing or case.expected.error:
-            with pytest.raises(
-                AzureResourceNotFoundError if case.expected.missing else AzureHttpResponseError
-            ):
+            with pytest.raises(AzureResourceNotFoundError if case.expected.missing else AzureHttpResponseError):
                 get_secret_from_manager(
                     secret_name=case.secret_name,
                     key_manager=KeyManagementSystem.AZURE_KEY_VAULT.value,
@@ -142,12 +139,15 @@ async def test_google_secret_manager_reads_can_finish_while_vault_is_busy() -> N
     )
     try:
         assert await asyncio.to_thread(vault_started.wait, 5)
-        assert await asyncio.wait_for(
-            async_get_secret_from_manager(
-                GoogleSecretManagerClient(), KeyManagementSystem.GOOGLE_SECRET_MANAGER.value, "example"
-            ),
-            timeout=5,
-        ) == "google value"
+        assert (
+            await asyncio.wait_for(
+                async_get_secret_from_manager(
+                    GoogleSecretManagerClient(), KeyManagementSystem.GOOGLE_SECRET_MANAGER.value, "example"
+                ),
+                timeout=5,
+            )
+            == "google value"
+        )
     finally:
         release_vault.set()
         assert await pending_vault == "vault value"
@@ -426,3 +426,18 @@ def test_the_clients_own_read_returns_a_cached_secret_as_stored(
     client: Final = holding(monkeypatch, "HANDLER_TEST_CACHED", stored)
     assert getattr(client, read)("HANDLER_TEST_CACHED") == stored
 
+
+@pytest.mark.parametrize(
+    ("holding", "read"),
+    [(_cyberark_holding, "sync_read_secret"), (_google_holding, "get_secret_from_google_secret_manager")],
+    ids=["cyberark", "google"],
+)
+def test_a_cached_json_string_secret_reads_as_its_value_as_on_main(
+    holding: Callable[[pytest.MonkeyPatch, str, str], object], read: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(litellm.proxy.proxy_server, "premium_user", True)
+    client: Final = holding(monkeypatch, "HANDLER_TEST_CACHED_STRING", '"sk-cached"')
+    assert (
+        getattr(client, read)("HANDLER_TEST_CACHED_STRING"),
+        getattr(client, "cached_secret")("HANDLER_TEST_CACHED_STRING"),
+    ) == ("sk-cached", "sk-cached")

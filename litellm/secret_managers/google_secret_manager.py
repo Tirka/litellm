@@ -18,7 +18,7 @@ from litellm.constants import SECRET_MANAGER_REFRESH_INTERVAL
 from litellm.integrations.gcs_bucket.gcs_bucket_base import GCSBucketBase
 from litellm.litellm_core_utils.core_helpers import require_attributes
 from litellm.llms.custom_httpx.http_handler import get_httpx_client
-from litellm.secret_managers.base_secret_manager import BaseSecretManager
+from litellm.secret_managers.base_secret_manager import BaseSecretManager, secret_in_cached_text
 from litellm.types.proxy.common_proxy_errors import CommonProxyErrors
 from litellm.types.secret_managers.main import KeyManagementSystem
 
@@ -91,7 +91,7 @@ class GoogleSecretManager(GCSBucketBase, BaseSecretManager):
 
     def cached_secret(self, secret_name: str) -> str | None:
         cached, value = self._read_cached_secret(secret_name)
-        return value if cached else None
+        return secret_in_cached_text(value) if cached else None
 
     def forget_cached_secret(self, secret_name: str) -> None:
         self._invalidate_secret_cache(secret_name)
@@ -110,7 +110,7 @@ class GoogleSecretManager(GCSBucketBase, BaseSecretManager):
         epoch: Final = self._secret_read_epoch(secret_name)
         cached, cached_secret = self._read_cached_secret(secret_name)
         if cached:
-            return cached_secret
+            return secret_in_cached_text(cached_secret)
 
         _secret_name: Final = f"projects/{self.PROJECT_ID}/secrets/{secret_name}/versions/latest"
         headers: Final = self.sync_construct_request_headers()

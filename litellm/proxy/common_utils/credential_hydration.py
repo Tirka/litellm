@@ -245,6 +245,15 @@ def _new_names_by_reference(
             yield reference, credential.credential_name
 
 
+def _worth_reusing(read: Future[_Secret] | None, in_use: bool) -> bool:
+    """A read still running, or a finished one that gave a secret for a reference a loaded credential uses."""
+    if read is None:
+        return False
+    if not read.done():
+        return True
+    return in_use and read.result() is not None
+
+
 def read_new_references(credentials: Sequence[CredentialItem]) -> SecretsRead:
     """Reads the secret manager references the loaded credentials do not hold yet and waits for them as a load would,
     by reference, with None for a read that has not finished. Called before the lock a load runs under, and handed to
@@ -259,12 +268,15 @@ def read_new_references(credentials: Sequence[CredentialItem]) -> SecretsRead:
             if secret_manager_would_be_consulted(reference)
         }
     )
+    in_use: Final = frozenset(
+        chain.from_iterable(_written_references(credential) for credential in litellm.credential_list)
+    )
     with _PENDING_READS_LOCK:
         _PENDING_READS.update(
             {
                 reference: _REFERENCE_READERS.submit(_referenced_secret, name, reference)
                 for reference, name in new_names.items()
-                if reference not in _PENDING_READS
+                if not _worth_reusing(_PENDING_READS.get(reference), reference in in_use)
             }
         )
         reads: Final = MappingProxyType({reference: _PENDING_READS[reference] for reference in new_names})
