@@ -831,3 +831,60 @@ async def test_reading_named_credentials_takes_a_started_read_of_a_reference_tha
         {"os.environ/HYDRATION_TEST_NEVER_RESOLVED": "secret read in the background"},
         {},
     )
+
+
+@pytest.mark.asyncio
+async def test_a_load_inside_loading_with_starts_its_background_reads_once_the_block_ends(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    reference: Final = "os.environ/HYDRATION_TEST_STARTED_AT_THE_END"
+    read: Final[list[str]] = []
+
+    def get_secret(name: str) -> str:
+        read.append(name)
+        return "AKIA-read-after-the-models"
+
+    monkeypatch.setattr(credential_hydration, "get_secret", get_secret)
+    monkeypatch.setattr(litellm, "credential_list", [])
+    _secret_manager_holding(monkeypatch)
+    credential: Final = CredentialItem(
+        credential_name="read-at-the-end", credential_values={"api_key": reference}, credential_info={}
+    )
+
+    async with loading_with(None):
+        (loaded,) = await asyncio.to_thread(resolved_credentials, (credential,))
+        started_inside: Final = reference in credential_hydration._PENDING_READS
+    started: Final = credential_hydration._PENDING_READS.get(reference)
+
+    assert started is not None
+    assert (loaded.credential_values, started_inside, await asyncio.wrap_future(started), read) == (
+        {"api_key": reference},
+        False,
+        "AKIA-read-after-the-models",
+        [reference],
+    )
+
+
+@pytest.mark.asyncio
+async def test_a_load_in_a_task_that_outlives_its_loading_with_block_starts_its_reads_at_once(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    reference: Final = "os.environ/HYDRATION_TEST_LOADED_AFTER_THE_BLOCK"
+    block_ended: Final = asyncio.Event()
+    monkeypatch.setattr(credential_hydration, "get_secret", lambda name: "AKIA-read-at-once")
+    monkeypatch.setattr(litellm, "credential_list", [])
+    _secret_manager_holding(monkeypatch)
+    credential: Final = CredentialItem(
+        credential_name="loaded-after-the-block", credential_values={"api_key": reference}, credential_info={}
+    )
+
+    async def load_after_the_block() -> bool:
+        await block_ended.wait()
+        _ = resolved_credentials((credential,))
+        return reference in credential_hydration._PENDING_READS
+
+    async with loading_with(None):
+        late_load: Final = asyncio.ensure_future(load_after_the_block())
+    block_ended.set()
+
+    assert await asyncio.wait_for(late_load, timeout=10) is True

@@ -192,6 +192,41 @@ def _read_references(
     return MappingProxyType({**from_environment, **from_manager})
 
 
+def _start_reads(names_by_reference: Sequence[tuple[str, str]]) -> None:
+    """Under _PENDING_READS_LOCK: starts a read of each reference no read is running for."""
+    _PENDING_READS.update(
+        {
+            reference: _REFERENCE_READERS.submit(_referenced_secret, name, reference)
+            for reference, name in dict(names_by_reference).items()
+            if reference not in _PENDING_READS
+        }
+    )
+
+
+class _ReadsToStart:
+    """Under _PENDING_READS_LOCK: the reads the loads inside a loading_with block start when it ends. A load that runs
+    after the block ended, in a task the block started, starts its reads at once."""
+
+    __slots__ = ("_ended", "_names_by_reference")
+
+    def __init__(self) -> None:
+        self._names_by_reference: list[tuple[str, str]] = []  # mutable-ok: filled by the loads inside the block
+        self._ended = False
+
+    def add(self, names_by_reference: Sequence[tuple[str, str]]) -> None:
+        if self._ended:
+            _start_reads(names_by_reference)
+        else:
+            self._names_by_reference.extend(names_by_reference)
+
+    def end(self) -> None:
+        self._ended = True
+        _start_reads(self._names_by_reference)
+
+
+_READS_TO_START: Final[ContextVar[_ReadsToStart | None]] = ContextVar("credential_reads_to_start", default=None)
+
+
 def _wait_while_reads_finish(reads: frozenset[Future[_Secret]]) -> None:
     """Returns once every read is done, once none has finished for the read deadline, or at the load deadline."""
     load_deadline: Final = time.monotonic() + CREDENTIAL_REFERENCE_LOAD_SECONDS
@@ -222,14 +257,14 @@ def _read_from_manager(
             }
         )
         in_flight: Final = frozenset(reference for reference in credential_names if reference in _PENDING_READS)
-        started: Final = MappingProxyType(
-            {
-                reference: _REFERENCE_READERS.submit(_referenced_secret, name, reference)
-                for reference, name in credential_names.items()
-                if reference not in in_flight
-            }
+        to_start: Final = tuple(
+            (reference, name) for reference, name in credential_names.items() if reference not in in_flight
         )
-        _PENDING_READS.update(started)
+        started_later: Final = _READS_TO_START.get()
+        if started_later is None:
+            _start_reads(to_start)
+        else:
+            started_later.add(to_start)
         awaited: Final = MappingProxyType(
             {
                 reference: _PENDING_READS[reference]
@@ -394,12 +429,18 @@ async def read_new_stored_references(
 @asynccontextmanager
 async def loading_with(read_first: SecretsRead | None) -> AsyncGenerator[None]:
     """Credential loads made inside this block take the reads in `read_first`, from read_new_references, and never
-    wait on the secret manager."""
+    wait on the secret manager. The background reads they start begin when the block ends, after the block has read
+    the models' own references."""
+    to_start: Final = _ReadsToStart()
     token: Final = _READ_FIRST.set(_NOTHING_READ if read_first is None else read_first)
+    started_later: Final = _READS_TO_START.set(to_start)
     try:
         yield
     finally:
+        _READS_TO_START.reset(started_later)
         _READ_FIRST.reset(token)
+        with _PENDING_READS_LOCK:
+            to_start.end()
 
 
 def _either(read_first: SecretsRead, read_now: SecretsRead) -> SecretsRead:
